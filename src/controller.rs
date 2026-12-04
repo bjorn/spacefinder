@@ -13,6 +13,7 @@ use humansize::{BINARY, format_size};
 use rustc_hash::FxHashSet;
 use slint::{ComponentHandle, Global, Model, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,14 @@ const DIR_TILE_RGB: (u8, u8, u8) = (0x6e, 0x6e, 0x78);
 /// directory, its new state, and the recursive mtime it was computed
 /// from (used to detect staleness).
 type SizeUpdate = (PathBuf, SizeState, Option<SystemTime>);
+
+struct LocationSnapshot {
+    path: PathBuf,
+    entries: Vec<Entry>,
+    column_cells: Vec<LaidCell>,
+    columns_show_hidden: bool,
+    device_text: SharedString,
+}
 
 thread_local! {
     /// Handle to the running `App`, set in [`App::new`]. Background size
@@ -81,6 +90,8 @@ pub struct App {
     /// an older generation are dropped by [`App::apply_size_updates`].
     generation: u64,
     listed_path: Option<PathBuf>,
+    recent_locations: VecDeque<LocationSnapshot>,
+    columns_show_hidden: bool,
     reading_folder: bool,
     listing_error: Option<String>,
     pending_folders: usize,
@@ -212,6 +223,8 @@ impl App {
             items_model,
             generation: 0,
             listed_path: None,
+            recent_locations: VecDeque::new(),
+            columns_show_hidden: cfg.show_hidden,
             reading_folder: false,
             listing_error: None,
             pending_folders: 0,
@@ -360,22 +373,55 @@ impl App {
         self.generation = self.generation.wrapping_add(1);
 
         self.reading_folder = true;
-        self.listing_error = None;
         self.pending_folders = 0;
         self.columns_root_size = None;
         if self.listed_path.as_ref() != Some(&self.current) {
-            self.entries.clear();
-            self.filtered.clear();
+            let snapshot = self
+                .recent_locations
+                .iter()
+                .position(|s| s.path == self.current)
+                .and_then(|i| self.recent_locations.remove(i));
+            let entries = std::mem::take(&mut self.entries);
+            let column_cells = std::mem::take(&mut self.column_cells);
+            if let Some(path) = self.listed_path.take()
+                && self.listing_error.is_none()
+            {
+                self.recent_locations.push_front(LocationSnapshot {
+                    path,
+                    entries,
+                    column_cells,
+                    columns_show_hidden: self.columns_show_hidden,
+                    device_text: self
+                        .ui
+                        .upgrade()
+                        .map(|ui| ui.get_device_text())
+                        .unwrap_or_default(),
+                });
+                self.recent_locations.truncate(8);
+            }
             self.selection.clear();
             self.last_clicked = None;
-            self.column_cells.clear();
-            self.columns_model.set_vec(Vec::new());
-            self.recompute_treemap();
+            let mut cells = Vec::new();
+            let mut device_text = SharedString::default();
+            if let Some(snapshot) = snapshot {
+                self.listed_path = Some(snapshot.path);
+                self.entries = snapshot.entries;
+                device_text = snapshot.device_text;
+                if snapshot.columns_show_hidden == self.show_hidden {
+                    cells = snapshot.column_cells;
+                }
+            }
+            self.rebuild_view();
+            self.set_column_cells(cells);
+            if self.view_mode == 3 {
+                self.recompute_treemap();
+            }
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_device_text(device_text);
+            }
         }
+        self.listing_error = None;
         self.push_ui_state();
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_device_text(Default::default());
-        }
 
         let path = self.current.clone();
         let generation = self.generation;
@@ -516,6 +562,7 @@ impl App {
     }
 
     fn set_column_cells(&mut self, laid: Vec<LaidCell>) {
+        self.columns_show_hidden = self.show_hidden;
         let selected = self.column_selected_path.as_deref();
         let cells: Vec<ColumnCell> = laid.iter().map(|c| laid_cell_to_ui(c, selected)).collect();
         self.columns_model.set_vec(cells);
