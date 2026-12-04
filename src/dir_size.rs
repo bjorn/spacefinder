@@ -212,194 +212,104 @@ where
     }
 }
 
-/// Mark cache entries for every ancestor of `path` (not `path` itself)
-/// as stale. Used by `walk_and_aggregate`'s cache-write-time check when
-/// a freshly walked dir's size differs from the prior cached size: the
-/// dir itself has just been updated with the correct value, but the
-/// ancestor totals built on the old value need to re-walk.
-///
-/// Delegates to [`invalidate_ancestors_of_paths`] on `path.parent()`:
-/// that function walks upward starting from each path it is given, so
-/// starting from the parent yields exactly the "ancestors of `path`"
-/// set with no code duplication.
-fn mark_ancestors_stale(path: &Path) {
-    if let Some(parent) = path.parent() {
-        invalidate_ancestors_of_paths(std::iter::once(parent));
-    }
+struct OpenDirectory {
+    path: PathBuf,
+    own_mtime: SystemTime,
+    newest: SystemTime,
+    bytes: u64,
+    unreadable: bool,
 }
 
-/// Perform the full walk for `root`, populate the cache, and emit
-/// `on_progress` for every directory encountered.
-fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn) {
-    // Canonicalize once so cache entries share a normalized key even if the
-    // user reached the dir via a symlink.
-    let canon_root = match std::fs::canonicalize(root) {
-        Ok(p) => p,
-        Err(e) => {
-            log::debug!("size: canonicalize {:?} failed: {}", root, e);
-            on_progress(root, SizeState::Unknown, None);
-            return;
-        }
+/// jwalk yields entries in depth-first order. When the walk leaves a
+/// directory, settle it and roll its totals into the still-open parent.
+fn finish_directory(stack: &mut Vec<OpenDirectory>, root: &Path, on_progress: &ProgressFn) {
+    let dir = stack.pop().unwrap();
+    let reported = if let Some(parent) = stack.last_mut() {
+        parent.bytes = parent.bytes.saturating_add(dir.bytes);
+        parent.newest = parent.newest.max(dir.newest);
+        dir.path.as_path()
+    } else {
+        root
     };
-
-    // Per-directory accumulator. Tuple is
-    // `(own_mtime, direct_bytes, running_max_mtime)`: own_mtime keys the
-    // cache; direct_bytes is summed at file-encounter time and rolled up
-    // bottom-up; running_max_mtime starts at own_mtime and is bumped by
-    // every file and (in the rollup pass) every descendant's final max.
-    let mut dir_info: FxHashMap<PathBuf, (SystemTime, u64, SystemTime)> = FxHashMap::default();
-    // Parent-dir path → child-dir paths, for the aggregation pass.
-    let mut dir_children: FxHashMap<PathBuf, Vec<PathBuf>> = FxHashMap::default();
-    // Dirs we failed to read completely. Their size is Unknown.
-    let mut dir_errors: FxHashMap<PathBuf, ()> = FxHashMap::default();
-    // Hardlinked files (nlink > 1) are counted the first time we see their
-    // inode in this walk — matching `du`'s default. Without this, container
-    // overlay storage inflates several-fold: podman layers share files across
-    // `diff/` trees via hardlinks, so the same inode gets summed many times.
-    let mut seen_inodes: FxHashSet<(u64, u64)> = FxHashSet::default();
-
-    // Seed the root so it appears in outputs even when empty.
-    match std::fs::metadata(&canon_root) {
-        Ok(meta) => {
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            dir_info.insert(canon_root.clone(), (mtime, 0, mtime));
-        }
-        Err(e) => {
-            log::debug!("size: stat root {:?} failed: {}", canon_root, e);
-            on_progress(root, SizeState::Unknown, None);
-            return;
+    if dir.unreadable {
+        on_progress(reported, SizeState::Unknown, None);
+        return;
+    }
+    let agg = CachedAgg {
+        own_mtime: dir.own_mtime,
+        size: dir.bytes,
+        recursive_mtime: Some(dir.newest),
+    };
+    {
+        let mut cache = CACHE.lock().unwrap();
+        let prior = cache.insert(dir.path.clone(), agg);
+        if prior.is_some_and(|p| p.size != dir.bytes) {
+            // Walker paths are already canonical cache keys.
+            for parent in dir.path.ancestors().skip(1) {
+                if let Some(entry) = cache.get_mut(parent) {
+                    entry.recursive_mtime = None;
+                }
+            }
         }
     }
+    on_progress(reported, SizeState::Known(dir.bytes), Some(dir.newest));
+}
 
-    // Walk. We use `process_read_dir` to capture per-directory state directly;
-    // iterating the resulting `DirEntryIter` is what actually drives the walk.
-    let walker = WalkDirGeneric::<((), ())>::new(&canon_root)
+fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn) {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        on_progress(root, SizeState::Unknown, None);
+        return;
+    };
+    let walker = WalkDirGeneric::<((), ())>::new(canon_root)
         .follow_links(false)
         .skip_hidden(false)
         .parallelism(Parallelism::Serial);
-
-    for dir_entry_result in walker {
-        match dir_entry_result {
-            Ok(entry) => {
-                let parent = entry.parent_path().to_path_buf();
-                let path = entry.path();
-
-                if entry.file_type.is_dir() {
-                    // Record this dir's own mtime for cache key.
-                    let mtime = entry
-                        .metadata()
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .unwrap_or(SystemTime::UNIX_EPOCH);
-                    dir_info.entry(path.clone()).or_insert((mtime, 0, mtime));
-                    // Remember this dir under its parent (skip the root itself;
-                    // its parent is outside the walk).
-                    if path != canon_root {
-                        dir_children
-                            .entry(parent.clone())
-                            .or_default()
-                            .push(path.clone());
-                    }
-                    // Did we fail to read its children?
-                    if entry
-                        .read_children
-                        .as_ref()
-                        .and_then(|rc| rc.error())
-                        .is_some()
-                    {
-                        dir_errors.insert(path, ());
-                    }
-                } else if entry.file_type.is_file() {
-                    // Add the file's on-disk size to its parent's direct-file
-                    // sum. Symlinks (file_type.is_symlink()) are intentionally
-                    // skipped: we do not follow them and we do not count the
-                    // symlink's own size.
-                    if let Ok(meta) = entry.metadata() {
-                        // Dedupe hardlinks so each inode is counted once per walk.
-                        if already_counted_hardlink(&meta, &mut seen_inodes) {
-                            continue;
-                        }
-                        let bytes = on_disk_bytes(&meta);
-                        let file_mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                        if let Some(info) = dir_info.get_mut(&parent) {
-                            info.1 = info.1.saturating_add(bytes);
-                            if file_mtime > info.2 {
-                                info.2 = file_mtime;
-                            }
-                        } else {
-                            // Parent not yet registered (root's direct files):
-                            // ensure the parent exists.
-                            let parent_mtime = std::fs::metadata(&parent)
-                                .ok()
-                                .and_then(|m| m.modified().ok())
-                                .unwrap_or(SystemTime::UNIX_EPOCH);
-                            let max = parent_mtime.max(file_mtime);
-                            dir_info.insert(parent.clone(), (parent_mtime, bytes, max));
-                        }
-                    }
-                }
+    let mut stack: Vec<OpenDirectory> = Vec::new();
+    let mut seen_inodes = FxHashSet::default();
+    for result in walker {
+        let entry = match result {
+            Ok(entry) => entry,
+            Err(error) => {
+                log::trace!("size: walk error: {error}");
+                continue;
             }
-            Err(e) => {
-                // A read_dir somewhere failed. The path isn't directly
-                // exposed on the error here for all variants, but we already
-                // flag dirs via `read_children_error` above when possible.
-                log::trace!("size: walk error: {}", e);
+        };
+        while stack.len() > entry.depth() {
+            finish_directory(&mut stack, root, on_progress);
+        }
+        if entry.file_type.is_dir() {
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            stack.push(OpenDirectory {
+                path: entry.path(),
+                own_mtime: mtime,
+                newest: mtime,
+                bytes: 0,
+                unreadable: entry
+                    .read_children
+                    .as_ref()
+                    .and_then(|rc| rc.error())
+                    .is_some(),
+            });
+        } else if entry.file_type.is_file()
+            && let Some(parent) = stack.last_mut()
+            && let Ok(meta) = entry.metadata()
+            && !already_counted_hardlink(&meta, &mut seen_inodes)
+        {
+            parent.bytes = parent.bytes.saturating_add(on_disk_bytes(&meta));
+            if let Ok(mtime) = meta.modified() {
+                parent.newest = parent.newest.max(mtime);
             }
         }
     }
-
-    // Bottom-up aggregation. Process dirs by descending depth so each dir's
-    // children are already totalled when we get to it.
-    let mut dirs: Vec<PathBuf> = dir_info.keys().cloned().collect();
-    dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-
-    // Per-dir final totals: (size_bytes, recursive_max_mtime).
-    let mut totals: FxHashMap<PathBuf, (u64, SystemTime)> = FxHashMap::default();
-    for dir in dirs {
-        let (own_mtime, direct_files, mut max_mtime) = dir_info[&dir];
-        let is_error_dir = dir_errors.contains_key(&dir);
-        let mut subtotal: u64 = direct_files;
-        if let Some(children) = dir_children.get(&dir) {
-            for child in children {
-                if let Some(&(child_total, child_max)) = totals.get(child) {
-                    subtotal = subtotal.saturating_add(child_total);
-                    if child_max > max_mtime {
-                        max_mtime = child_max;
-                    }
-                }
-            }
-        }
-        totals.insert(dir.clone(), (subtotal, max_mtime));
-
-        let reported = if dir == canon_root { root } else { &dir };
-        if is_error_dir {
-            // The directory itself was unreadable: we have no idea what's
-            // inside. Do not cache; a retry later may succeed (e.g. after the
-            // user fixes permissions).
-            on_progress(reported, SizeState::Unknown, None);
-        } else {
-            // Populate the cache and notify the caller. The total is a
-            // best-effort sum: any unreadable descendants simply don't
-            // contribute their bytes to our tally.
-            let agg = CachedAgg {
-                own_mtime,
-                size: subtotal,
-                recursive_mtime: Some(max_mtime),
-            };
-            let prior_size = match CACHE.lock() {
-                Ok(mut cache) => cache.insert(dir.clone(), agg).map(|p| p.size),
-                Err(_) => None,
-            };
-            if let Some(prev) = prior_size
-                && prev != subtotal
-            {
-                // The dir's size moved since we last walked it. Any
-                // ancestor total that included the old value is now
-                // stale; flag them so the next visit re-walks.
-                mark_ancestors_stale(&dir);
-            }
-            on_progress(reported, SizeState::Known(subtotal), agg.recursive_mtime);
-        }
+    if stack.is_empty() {
+        on_progress(root, SizeState::Unknown, None);
+    }
+    while !stack.is_empty() {
+        finish_directory(&mut stack, root, on_progress);
     }
 }
 
