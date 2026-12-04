@@ -1,4 +1,5 @@
 import { Spinner } from "std-widgets.slint";
+import { TextButton } from "icon_button.slint";
 import { Theme } from "theme.slint";
 import { HeaderBar, Crumb } from "header_bar.slint";
 import { Sidebar, SidebarItem } from "sidebar.slint";
@@ -41,6 +42,7 @@ export component MainWindow inherits Window {
     in property <[ColumnCell]> column-cells;
     // Squarified treemap view state.
     in property <[Tile]> treemap-tiles;
+    in property <string> unavailable-names;
     // File-type legend shown over the treemap and columns views.
     in property <[LegendItem]> treemap-legend;
     // Whether the "Legend" status-bar entry is being hovered. Drives
@@ -211,6 +213,24 @@ export component MainWindow inherits Window {
                         background-clicked => { root.background-clicked(); }
                         background-right-clicked(x, y) => {
                             root.background-right-clicked(x + parent.absolute-position.x, y + parent.absolute-position.y);
+                        }
+                    }
+
+                    if root.view-mode == 3 && root.unavailable-names != "" : HorizontalLayout {
+                        padding: 4px;
+                        padding-left: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: @tr("Size unavailable: {}", root.unavailable-names);
+                            overflow: elide;
+                            min-width: 0;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            color: Theme.text-muted;
+                        }
+                        TextButton {
+                            text: @tr("Show list");
+                            clicked => { root.view-mode-changed(0); }
                         }
                     }
 

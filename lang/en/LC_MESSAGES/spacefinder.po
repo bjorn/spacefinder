@@ -315,6 +315,18 @@ msgid "Reading folder…"
 msgstr ""
 
 msgctxt "Rust"
+msgid "Scanning {}…"
+msgstr ""
+
+msgctxt "MainWindow"
+msgid "Size unavailable: {}"
+msgstr ""
+
+msgctxt "MainWindow"
+msgid "Show list"
+msgstr ""
+
+msgctxt "Rust"
 msgid "Updating columns…"
 msgstr ""
 

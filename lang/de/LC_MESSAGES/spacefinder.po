@@ -315,6 +315,18 @@ msgid "Reading folder…"
 msgstr "Ordner wird gelesen…"
 
 msgctxt "Rust"
+msgid "Scanning {}…"
+msgstr "{} wird durchsucht…"
+
+msgctxt "MainWindow"
+msgid "Size unavailable: {}"
+msgstr "Größe unbekannt: {}"
+
+msgctxt "MainWindow"
+msgid "Show list"
+msgstr "Liste anzeigen"
+
+msgctxt "Rust"
 msgid "Updating columns…"
 msgstr "Spalten werden aktualisiert…"
 

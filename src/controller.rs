@@ -94,7 +94,7 @@ pub struct App {
     columns_show_hidden: bool,
     reading_folder: bool,
     listing_error: Option<String>,
-    pending_folders: usize,
+    pending_folders: FxHashSet<PathBuf>,
     columns_root_size: Option<SizeState>,
     columns_layout_running: bool,
     columns_layout_requested: bool,
@@ -227,7 +227,7 @@ impl App {
             columns_show_hidden: cfg.show_hidden,
             reading_folder: false,
             listing_error: None,
-            pending_folders: 0,
+            pending_folders: FxHashSet::default(),
             columns_root_size: None,
             columns_layout_running: false,
             columns_layout_requested: false,
@@ -373,7 +373,7 @@ impl App {
         self.generation = self.generation.wrapping_add(1);
 
         self.reading_folder = true;
-        self.pending_folders = 0;
+        self.pending_folders.clear();
         self.columns_root_size = None;
         if self.listed_path.as_ref() != Some(&self.current) {
             let snapshot = self
@@ -498,7 +498,7 @@ impl App {
             self.selection.insert(eidx);
             self.last_clicked = Some(eidx);
         }
-        self.pending_folders = jobs.len();
+        self.pending_folders = jobs.iter().cloned().collect();
         self.spawn_size_jobs(jobs);
         if self.view_mode == 2 {
             self.spawn_columns_size_jobs();
@@ -587,6 +587,16 @@ impl App {
     /// Rust round-trip. This means the layout does not depend on the
     /// window size at all.
     fn recompute_treemap(&mut self) {
+        if let Some(ui) = self.ui.upgrade() {
+            let unavailable: Vec<_> = self
+                .filtered
+                .iter()
+                .map(|&i| &self.entries[i])
+                .filter(|e| e.size_state == SizeState::Unknown)
+                .map(|e| e.name.as_str())
+                .collect();
+            ui.set_unavailable_names(unavailable.join(", ").into());
+        }
         let inputs: Vec<treemap::TileInput> = self
             .filtered
             .iter()
@@ -709,7 +719,7 @@ impl App {
             if path == self.current {
                 self.columns_root_size = Some(state);
             } else {
-                self.pending_folders -= 1;
+                self.pending_folders.remove(&path);
                 self.on_size_update_inner(&path, state, recursive_mtime);
             }
         }
@@ -867,7 +877,7 @@ impl App {
     /// would defeat the responsiveness batching.
     fn refresh_status_text(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let pending = self.pending_folders
+        let pending = self.pending_folders.len()
             + usize::from(
                 self.view_mode == 2 && self.columns_root_size == Some(SizeState::Calculating),
             );
@@ -877,7 +887,15 @@ impl App {
             tr("Reading folder…")
         } else if let Some(error) = &self.listing_error {
             error.clone()
-        } else if pending > 0 {
+        } else if pending == 1 {
+            let path = self.pending_folders.iter().next().unwrap_or(&self.current);
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
+            let progress = tr_fmt("Scanning {}…", &[&name]);
+            format!("{progress}   ·   {}", self.compute_status_text())
+        } else if pending > 1 {
             let progress = tr_n_fmt(
                 "Scanning {} folder…",
                 "Scanning {} folders…",
