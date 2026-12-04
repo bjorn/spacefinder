@@ -215,17 +215,21 @@ export component MainWindow inherits Window {
                     }
 
                     // Status bar
-                    Rectangle {
-                        height: 22px;
+                    status-bar := Rectangle {
+                        height: 28px;
                         background: Theme.bg-component;
                         HorizontalLayout {
                             padding-left: 12px;
                             padding-right: 12px;
                             spacing: 12px;
-                            if root.scanning : Spinner {
-                                width: 14px;
-                                height: 14px;
-                                indeterminate: true;
+                            if root.scanning : Rectangle {
+                                width: 16px;
+                                Spinner {
+                                    width: 16px;
+                                    height: 16px;
+                                    y: (parent.height - self.height) / 2;
+                                    indeterminate: true;
+                                }
                             }
                             Text {
                                 text: root.status-text;
@@ -268,12 +272,12 @@ export component MainWindow inherits Window {
 
     // Floating file-type legend. Shown only while the status-bar
     // "Legend" entry is hovered. It floats in the bottom-right corner
-    // above the content (clear of the 22px status bar) and is content-
+    // above the status bar and is content-
     // sized, so it never consumes layout space or covers the views.
     if root.legend-hovered && root.treemap-legend.length > 0 : Legend {
         items: root.treemap-legend;
         x: root.width - self.width - 12px;
-        y: root.height - self.height - 30px;
+        y: root.height - status-bar.height - self.height - 8px;
     }
 
     // Context menu overlay.
