@@ -33,6 +33,7 @@
 use jwalk::rayon::{ThreadPool, ThreadPoolBuilder};
 use jwalk::{Parallelism, WalkDirGeneric};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
@@ -136,9 +137,9 @@ impl SizeEngine {
         dir: PathBuf,
         done: impl FnOnce(SizeState, Option<SystemTime>) + Send + 'static,
     ) {
-        let Ok(path) = std::fs::canonicalize(dir) else {
-            done(SizeState::Unknown, None);
-            return;
+        let path = match std::fs::canonicalize(dir) {
+            Ok(path) => path,
+            Err(error) => return done(SizeState::Unknown(error.kind()), None),
         };
         let mtime = std::fs::metadata(&path)
             .ok()
@@ -187,7 +188,7 @@ impl SizeEngine {
         let engine = self.clone();
         self.pool.spawn(move || {
             loop {
-                let result = std::cell::Cell::new((SizeState::Unknown, None));
+                let result = std::cell::Cell::new((SizeState::Unknown(ErrorKind::Other), None));
                 walk_and_aggregate(&path, &|reported, state, time| {
                     if reported == path {
                         result.set((state, time));
@@ -329,7 +330,7 @@ struct OpenDirectory {
     own_mtime: SystemTime,
     newest: SystemTime,
     bytes: u64,
-    unreadable: bool,
+    read_error: Option<ErrorKind>,
 }
 
 /// jwalk yields entries in depth-first order. When the walk leaves a
@@ -348,8 +349,8 @@ fn finish_directory(
     } else {
         root
     };
-    if dir.unreadable {
-        on_progress(reported, SizeState::Unknown, None);
+    if let Some(kind) = dir.read_error {
+        on_progress(reported, SizeState::Unknown(kind), None);
         return;
     }
     let agg = CachedAgg {
@@ -381,9 +382,9 @@ fn finish_directory(
 
 fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn<'_>) {
     let revision = CACHE.lock().unwrap().revision;
-    let Ok(canon_root) = std::fs::canonicalize(root) else {
-        on_progress(root, SizeState::Unknown, None);
-        return;
+    let canon_root = match std::fs::canonicalize(root) {
+        Ok(path) => path,
+        Err(error) => return on_progress(root, SizeState::Unknown(error.kind()), None),
     };
     let walker = WalkDirGeneric::<((), ())>::new(canon_root)
         .follow_links(false)
@@ -395,6 +396,9 @@ fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn<'_>) {
         let entry = match result {
             Ok(entry) => entry,
             Err(error) => {
+                if error.depth() == 0 {
+                    return on_progress(root, SizeState::Unknown(walk_error_kind(&error)), None);
+                }
                 log::trace!("size: walk error: {error}");
                 continue;
             }
@@ -413,11 +417,11 @@ fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn<'_>) {
                 own_mtime: mtime,
                 newest: mtime,
                 bytes: 0,
-                unreadable: entry
+                read_error: entry
                     .read_children
                     .as_ref()
                     .and_then(|rc| rc.error())
-                    .is_some(),
+                    .map(walk_error_kind),
             });
         } else if entry.file_type.is_file()
             && let Some(parent) = stack.last_mut()
@@ -431,17 +435,39 @@ fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn<'_>) {
         }
     }
     if stack.is_empty() {
-        on_progress(root, SizeState::Unknown, None);
+        on_progress(root, SizeState::Unknown(ErrorKind::Other), None);
     }
     while !stack.is_empty() {
         finish_directory(&mut stack, root, revision, on_progress);
     }
 }
 
+fn walk_error_kind(error: &jwalk::Error) -> ErrorKind {
+    error
+        .io_error()
+        .map_or(ErrorKind::Other, std::io::Error::kind)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn missing_root_reports_not_found() {
+        let parent = tempfile::tempdir().unwrap();
+        let engine = Arc::new(SizeEngine::new());
+        let (send, receive) = std::sync::mpsc::channel();
+        engine.compute_root(parent.path().join("gone"), move |state, _| {
+            send.send(state).unwrap();
+        });
+        assert_eq!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            SizeState::Unknown(ErrorKind::NotFound)
+        );
+    }
 
     #[test]
     fn simultaneous_requests_share_a_pass_and_refresh_gets_a_new_one() {

@@ -17,6 +17,12 @@ export global FileListState {
     in-out property <string> editing-text: "";
 }
 
+component SizeColumn inherits Rectangle {
+    horizontal-stretch: 1;
+    preferred-width: 108px;
+    min-width: 108px;
+}
+
 component ListHeader inherits Rectangle {
     in property <int> sort-col;
     in property <bool> sort-asc;
@@ -82,10 +88,7 @@ component ListHeader inherits Rectangle {
             }
             TouchArea { clicked => { root.sort-changed(1); } }
         }
-        if root.show-size : Rectangle {
-            horizontal-stretch: 1;
-            preferred-width: 0;
-            min-width: 0;
+        if root.show-size : SizeColumn {
             HorizontalLayout {
                 alignment: end;
                 spacing: 4px;
@@ -172,10 +175,7 @@ component ListRow inherits Rectangle {
                 font-size: 12px;
             }
         }
-        Rectangle {
-            horizontal-stretch: 1;
-            preferred-width: 0;
-            min-width: 0;
+        SizeColumn {
             Text {
                 width: parent.width;
                 text: root.item.size-text;

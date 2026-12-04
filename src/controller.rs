@@ -531,7 +531,9 @@ impl App {
         let path = self.current.clone();
         let generation = self.generation;
         let show_hidden = self.show_hidden;
-        let root_size = self.columns_root_size.unwrap_or(SizeState::Unknown);
+        let root_size = self
+            .columns_root_size
+            .unwrap_or(SizeState::Unknown(std::io::ErrorKind::Other));
         let ui = self.ui.clone();
         self.columns_layout_running = true;
         self.refresh_status_text();
@@ -590,7 +592,7 @@ impl App {
                 .filtered
                 .iter()
                 .map(|&i| &self.entries[i])
-                .filter(|e| e.size_state == SizeState::Unknown)
+                .filter(|e| matches!(e.size_state, SizeState::Unknown(_)))
                 .map(|e| e.name.as_str())
                 .collect();
             ui.set_unavailable_names(unavailable.join(", ").into());
@@ -924,11 +926,7 @@ impl App {
         for (index, path) in places {
             let ui = self.ui.clone();
             self.size_engine.compute_root(path, move |state, _| {
-                let size = match state {
-                    SizeState::Known(bytes) => format_size(bytes, BINARY),
-                    SizeState::Unknown => "?".into(),
-                    SizeState::Calculating => return,
-                };
+                let size = state.display_text();
                 let _ = ui.upgrade_in_event_loop(move |ui| {
                     let model = ui.get_sidebar_items();
                     if let Some(mut row) = model.row_data(index) {

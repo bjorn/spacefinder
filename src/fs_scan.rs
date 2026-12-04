@@ -1,7 +1,9 @@
 use crate::category::FileCategory;
+use crate::i18n::tr;
 use chrono::{DateTime, Local};
 use humansize::{BINARY, format_size};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -40,7 +42,19 @@ pub enum SizeState {
     /// Size is known in bytes.
     Known(u64),
     /// Could not be determined (e.g. permission denied walking the subtree).
-    Unknown,
+    Unknown(ErrorKind),
+}
+
+impl SizeState {
+    pub fn display_text(self) -> String {
+        match self {
+            Self::Known(bytes) => format_size(bytes, BINARY),
+            Self::Calculating => "…".into(),
+            Self::Unknown(ErrorKind::PermissionDenied) => tr("Access denied"),
+            Self::Unknown(ErrorKind::NotFound) => tr("Not found"),
+            Self::Unknown(_) => tr("Read error"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -76,12 +90,7 @@ impl Entry {
 
     pub fn size_text(&self) -> String {
         if self.is_dir {
-            match self.size_state {
-                SizeState::Known(n) => format_size(n, BINARY),
-                // Single-char placeholders to keep the column compact.
-                SizeState::Calculating => "\u{2026}".to_string(), // "…"
-                SizeState::Unknown => "?".to_string(),
-            }
+            self.size_state.display_text()
         } else {
             format_size(self.size, BINARY)
         }
@@ -139,7 +148,7 @@ pub fn total_known_sizes(entries: &[&Entry]) -> (u64, bool) {
     for e in entries {
         match e.size_state {
             SizeState::Known(n) => sum = sum.saturating_add(n),
-            SizeState::Calculating | SizeState::Unknown => any_unknown = true,
+            SizeState::Calculating | SizeState::Unknown(_) => any_unknown = true,
         }
     }
     (sum, any_unknown)

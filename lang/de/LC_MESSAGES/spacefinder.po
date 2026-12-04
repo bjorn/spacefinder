@@ -319,6 +319,18 @@ msgid "Scanning {}…"
 msgstr "{} wird durchsucht…"
 
 msgctxt "Rust"
+msgid "Access denied"
+msgstr "Zugriff verweigert"
+
+msgctxt "Rust"
+msgid "Not found"
+msgstr "Nicht gefunden"
+
+msgctxt "Rust"
+msgid "Read error"
+msgstr "Lesefehler"
+
+msgctxt "Rust"
 msgid "Calculating size of {}…"
 msgstr "Größe von {} wird berechnet…"
 

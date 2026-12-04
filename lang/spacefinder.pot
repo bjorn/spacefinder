@@ -321,6 +321,18 @@ msgid "Scanning {}…"
 msgstr ""
 
 msgctxt "Rust"
+msgid "Access denied"
+msgstr ""
+
+msgctxt "Rust"
+msgid "Not found"
+msgstr ""
+
+msgctxt "Rust"
+msgid "Read error"
+msgstr ""
+
+msgctxt "Rust"
 msgid "Calculating size of {}…"
 msgstr ""
 

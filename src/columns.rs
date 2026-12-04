@@ -151,11 +151,7 @@ pub fn lay_out(root: &Path, show_hidden: bool, root_size: SizeState) -> Vec<Laid
     cells.push(LaidCell {
         col: 0,
         name: root_name,
-        size_text: match root_size {
-            SizeState::Known(size) => format_size(size, BINARY),
-            SizeState::Calculating => "…".into(),
-            SizeState::Unknown => "?".into(),
-        },
+        size_text: root_size.display_text(),
         is_dir: true,
         y_start: 0.0,
         y_end: 1.0,
