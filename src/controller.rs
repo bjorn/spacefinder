@@ -775,7 +775,11 @@ impl App {
             let e = &self.entries[eidx];
             items.push(FileItem {
                 name: e.name.clone().into(),
-                icon: self.icons.for_path(&e.path, e.is_dir),
+                icon: if e.is_dir {
+                    self.icons.folder()
+                } else {
+                    self.icons.file()
+                },
                 is_dir: e.is_dir,
                 size_text: e.size_text().into(),
                 modified_text: e.modified_text().into(),

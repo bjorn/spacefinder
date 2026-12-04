@@ -30,8 +30,6 @@ serde_json = "1"
 clap = { version = "4.6.1", features = ["derive"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-freedesktop-icons = "0.4"
-xdg-mime = "0.4"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(unix)'.dependencies]

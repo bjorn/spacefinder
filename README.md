@@ -48,8 +48,6 @@ operations with undo, watcher-based auto-refresh.
 - [Slint](https://slint.dev/) 1.19 for the UI
 - Rayon for shared, parallel directory scans
 - `trash` for move-to-trash
-- `xdg-mime` and `freedesktop-icons` for MIME resolution (kept minimal for
-  speed; richer icons are on the roadmap)
 
 Slint's built-in translation system handles i18n via gettext `.po` files
 compiled into the binary by `build.rs`.
