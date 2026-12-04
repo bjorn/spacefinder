@@ -318,6 +318,14 @@ msgctxt "Rust"
 msgid "Scanning {}…"
 msgstr ""
 
+msgctxt "Rust"
+msgid "Calculating size of {}…"
+msgstr ""
+
+msgctxt "Rust"
+msgid "Calculating sidebar sizes…"
+msgstr ""
+
 msgctxt "MainWindow"
 msgid "Size unavailable: {}"
 msgstr ""

@@ -1,13 +1,10 @@
-use crate::dir_size::SizeEngine;
+use crate::SidebarItem;
 use crate::disk;
-use crate::fs_scan::SizeState;
 use crate::i18n::tr;
 use crate::icons::Icons;
-use crate::{MainWindow, SidebarItem};
 use humansize::{BINARY, format_size};
-use slint::{Model, SharedString};
+use slint::SharedString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 pub const TRASH_TAG: &str = "__trash__";
 
@@ -169,32 +166,4 @@ fn push_place(
         is_header: false,
     });
     to_size.push((idx, path.to_path_buf()));
-}
-
-/// Schedule a recursive-size computation for every Places entry through the
-/// shared [`SizeEngine`]. Cache hits flow back synchronously; misses spawn
-/// onto the engine's thread pool. An active scan of the same root also
-/// supplies the sidebar result.
-pub fn spawn_places_size_jobs(
-    engine: Arc<SizeEngine>,
-    ui: slint::Weak<MainWindow>,
-    targets: Vec<(usize, PathBuf)>,
-) {
-    for (idx, path) in targets {
-        let ui_for_cb = ui.clone();
-        engine.compute_root(path, move |state, _| {
-            let formatted = match state {
-                SizeState::Known(n) => format_size(n, BINARY),
-                SizeState::Unknown => String::new(),
-                SizeState::Calculating => return,
-            };
-            let _ = ui_for_cb.upgrade_in_event_loop(move |ui| {
-                let model = ui.get_sidebar_items();
-                if let Some(mut row) = model.row_data(idx) {
-                    row.size = formatted.into();
-                    model.set_row_data(idx, row);
-                }
-            });
-        });
-    }
 }

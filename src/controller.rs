@@ -95,6 +95,7 @@ pub struct App {
     reading_folder: bool,
     listing_error: Option<String>,
     pending_folders: FxHashSet<PathBuf>,
+    pending_places: Vec<usize>,
     columns_root_size: Option<SizeState>,
     columns_layout_running: bool,
     columns_layout_requested: bool,
@@ -228,6 +229,7 @@ impl App {
             reading_folder: false,
             listing_error: None,
             pending_folders: FxHashSet::default(),
+            pending_places: places_to_size.iter().map(|(index, _)| *index).collect(),
             columns_root_size: None,
             columns_layout_running: false,
             columns_layout_requested: false,
@@ -254,11 +256,7 @@ impl App {
         // Fill in the recursive used-space totals for each Places entry via
         // the shared SizeEngine, so cache + on-disk-byte semantics match the
         // file/grid/columns views.
-        sidebar::spawn_places_size_jobs(
-            app.borrow().size_engine.clone(),
-            ui.as_weak(),
-            places_to_size,
-        );
+        app.borrow().spawn_places_size_jobs(places_to_size);
 
         wire_callbacks(ui, app.clone());
         {
@@ -882,7 +880,9 @@ impl App {
                 self.view_mode == 2 && self.columns_root_size == Some(SizeState::Calculating),
             );
         let laying_out = self.view_mode == 2 && self.columns_layout_running;
-        ui.set_scanning(self.reading_folder || pending > 0 || laying_out);
+        ui.set_scanning(
+            self.reading_folder || pending > 0 || laying_out || !self.pending_places.is_empty(),
+        );
         let text = if self.reading_folder {
             tr("Reading folder…")
         } else if let Some(error) = &self.listing_error {
@@ -905,10 +905,46 @@ impl App {
             format!("{progress}   ·   {}", self.compute_status_text())
         } else if laying_out {
             tr("Updating columns…")
+        } else if !self.pending_places.is_empty() {
+            let progress = match self.pending_places.as_slice() {
+                [index] => {
+                    let row = ui.get_sidebar_items().row_data(*index).unwrap();
+                    tr_fmt("Calculating size of {}…", &[&row.label])
+                }
+                _ => tr("Calculating sidebar sizes…"),
+            };
+            format!("{progress}   ·   {}", self.compute_status_text())
         } else {
             self.compute_status_text()
         };
         ui.set_status_text(text.into());
+    }
+
+    fn spawn_places_size_jobs(&self, places: Vec<(usize, PathBuf)>) {
+        for (index, path) in places {
+            let ui = self.ui.clone();
+            self.size_engine.compute_root(path, move |state, _| {
+                let size = match state {
+                    SizeState::Known(bytes) => format_size(bytes, BINARY),
+                    SizeState::Unknown => "?".into(),
+                    SizeState::Calculating => return,
+                };
+                let _ = ui.upgrade_in_event_loop(move |ui| {
+                    let model = ui.get_sidebar_items();
+                    if let Some(mut row) = model.row_data(index) {
+                        row.size = size.into();
+                        model.set_row_data(index, row);
+                    }
+                    APP_TLS.with(|slot| {
+                        if let Some(app) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                            let mut app = app.borrow_mut();
+                            app.pending_places.retain(|&pending| pending != index);
+                            app.refresh_status_text();
+                        }
+                    });
+                });
+            });
+        }
     }
 
     /// Build the right-aligned "N free of M" segment for the status bar.
