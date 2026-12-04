@@ -145,7 +145,10 @@ export component HeaderBar inherits Rectangle {
         search := LineEdit {
             text: root.search-text;
             placeholder-text: @tr("Type to search…");
-            width: min(200px, root.width / 4);
+            min-width: 100px;
+            preferred-width: 200px;
+            max-width: 200px;
+            horizontal-stretch: 0;
             edited(text) => { root.search-changed(text); }
         }
 
