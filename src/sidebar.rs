@@ -5,7 +5,6 @@ use crate::i18n::tr;
 use crate::icons::Icons;
 use crate::{MainWindow, SidebarItem};
 use humansize::{BINARY, format_size};
-use rustc_hash::FxHashMap;
 use slint::{Model, SharedString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -187,19 +186,11 @@ pub fn spawn_places_size_jobs(
     targets: Vec<(usize, PathBuf)>,
 ) {
     for (idx, path) in targets {
-        // Pre-resolve canonical form so the worker-side comparison matches
-        // whatever the walker reports (the engine canonicalizes its root).
-        let mut keys: FxHashMap<PathBuf, ()> = FxHashMap::default();
-        keys.insert(path.clone(), ());
-        if let Ok(canon) = std::fs::canonicalize(&path) {
-            keys.insert(canon, ());
-        }
-        let keys = Arc::new(keys);
-
+        let requested = path.clone();
         let ui_for_cb = ui.clone();
         let on_progress: crate::dir_size::ProgressFn =
             Box::new(move |reported: &Path, state: SizeState, _recursive_mtime| {
-                if !keys.contains_key(reported) {
+                if reported != requested {
                     return;
                 }
                 let formatted = match state {

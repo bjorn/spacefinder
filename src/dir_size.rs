@@ -1,7 +1,7 @@
 //! Recursive directory size engine.
 //!
 //! Computes the total on-disk size of a directory subtree in the background
-//! using `jwalk` for parallel traversal. Results are memoised in a process-wide
+//! using `jwalk` for traversal. Results are memoised in a process-wide
 //! cache keyed by `(canonical_path, mtime)` so re-visits are instant and each
 //! subtree is walked at most once.
 //!
@@ -27,14 +27,16 @@
 //!
 //! # Parallelism
 //!
-//! A single shared `rayon::ThreadPool` sized to the number of logical CPUs is
-//! used both to dispatch compute jobs and as the jwalk backing pool.
+//! Independent roots run in parallel. Each worker reads its own subtree so a
+//! walk never blocks waiting for another worker from the same pool.
 
 use jwalk::rayon::{ThreadPool, ThreadPoolBuilder};
 use jwalk::{Parallelism, WalkDirGeneric};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 use crate::fs_scan::{SizeState, on_disk_bytes};
@@ -92,7 +94,7 @@ pub type ProgressFn = Box<dyn Fn(&Path, SizeState, Option<SystemTime>) + Send + 
 
 /// Parallel size computer with a shared cache.
 pub struct SizeEngine {
-    pool: Arc<ThreadPool>,
+    pool: ThreadPool,
 }
 
 impl SizeEngine {
@@ -105,15 +107,14 @@ impl SizeEngine {
             .thread_name(|i| format!("space-size-{}", i))
             .build()
             .expect("build rayon pool");
-        Self {
-            pool: Arc::new(pool),
-        }
+        Self { pool }
     }
 
     /// Schedule the size of `dir` (and all its descendant directories) to be
     /// computed in the background. For each directory settled by the walk,
     /// including every subdirectory visited, not only `dir`, `on_progress`
-    /// is invoked with the resolved `SizeState`.
+    /// is invoked with the resolved `SizeState`. The root is reported using
+    /// the caller's path, including relative paths and symlink components.
     ///
     /// Cache hits short-circuit: if `dir`'s `(path, mtime)` is already cached,
     /// `on_progress` is invoked synchronously on the calling thread with
@@ -124,16 +125,13 @@ impl SizeEngine {
     pub fn compute(&self, dir: PathBuf, _generation: u64, on_progress: ProgressFn) {
         // Fast path: cache hit for the top-level dir. This is the common case
         // when re-navigating into a previously-walked tree.
-        if let Some((canon, agg)) = lookup_cached(&dir) {
-            on_progress(&canon, SizeState::Known(agg.size), agg.recursive_mtime);
+        if let Some((_, agg)) = lookup_cached(&dir) {
+            on_progress(&dir, SizeState::Known(agg.size), agg.recursive_mtime);
             return;
         }
 
-        let pool = self.pool.clone();
-        let pool_for_walk = pool.clone();
-        pool.spawn(move || {
-            walk_and_aggregate(&dir, pool_for_walk, &on_progress);
-        });
+        self.pool
+            .spawn(move || walk_and_aggregate(&dir, &on_progress));
     }
 }
 
@@ -232,7 +230,7 @@ fn mark_ancestors_stale(path: &Path) {
 
 /// Perform the full walk for `root`, populate the cache, and emit
 /// `on_progress` for every directory encountered.
-fn walk_and_aggregate(root: &Path, pool: Arc<ThreadPool>, on_progress: &ProgressFn) {
+fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn) {
     // Canonicalize once so cache entries share a normalized key even if the
     // user reached the dir via a symlink.
     let canon_root = match std::fs::canonicalize(root) {
@@ -268,7 +266,7 @@ fn walk_and_aggregate(root: &Path, pool: Arc<ThreadPool>, on_progress: &Progress
         }
         Err(e) => {
             log::debug!("size: stat root {:?} failed: {}", canon_root, e);
-            on_progress(&canon_root, SizeState::Unknown, None);
+            on_progress(root, SizeState::Unknown, None);
             return;
         }
     }
@@ -278,10 +276,7 @@ fn walk_and_aggregate(root: &Path, pool: Arc<ThreadPool>, on_progress: &Progress
     let walker = WalkDirGeneric::<((), ())>::new(&canon_root)
         .follow_links(false)
         .skip_hidden(false)
-        .parallelism(Parallelism::RayonExistingPool {
-            pool,
-            busy_timeout: None,
-        });
+        .parallelism(Parallelism::Serial);
 
     for dir_entry_result in walker {
         match dir_entry_result {
@@ -376,11 +371,12 @@ fn walk_and_aggregate(root: &Path, pool: Arc<ThreadPool>, on_progress: &Progress
         }
         totals.insert(dir.clone(), (subtotal, max_mtime));
 
+        let reported = if dir == canon_root { root } else { &dir };
         if is_error_dir {
             // The directory itself was unreadable: we have no idea what's
             // inside. Do not cache; a retry later may succeed (e.g. after the
             // user fixes permissions).
-            on_progress(&dir, SizeState::Unknown, None);
+            on_progress(reported, SizeState::Unknown, None);
         } else {
             // Populate the cache and notify the caller. The total is a
             // best-effort sum: any unreadable descendants simply don't
@@ -402,7 +398,7 @@ fn walk_and_aggregate(root: &Path, pool: Arc<ThreadPool>, on_progress: &Progress
                 // stale; flag them so the next visit re-walks.
                 mark_ancestors_stale(&dir);
             }
-            on_progress(&dir, SizeState::Known(subtotal), agg.recursive_mtime);
+            on_progress(reported, SizeState::Known(subtotal), agg.recursive_mtime);
         }
     }
 }
@@ -447,6 +443,29 @@ mod tests {
             expected = expected.saturating_add(on_disk_bytes(&std::fs::metadata(&p).unwrap()));
         }
         (root, expected)
+    }
+
+    #[test]
+    fn one_worker_completes_cold_and_cached_relative_roots() {
+        let temp = tempfile::tempdir_in(".").unwrap();
+        let root = temp.path().file_name().unwrap().to_owned();
+        let engine = SizeEngine {
+            pool: ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+        };
+        for generation in 0..2 {
+            let (send, receive) = std::sync::mpsc::channel();
+            engine.compute(
+                PathBuf::from(&root),
+                generation,
+                Box::new(move |path, state, _| send.send((path.to_owned(), state)).unwrap()),
+            );
+            assert_eq!(
+                receive
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                (PathBuf::from(&root), SizeState::Known(0))
+            );
+        }
     }
 
     /// Cold run walks the tree, warm run must hit the cache and still report
@@ -537,7 +556,7 @@ mod tests {
         let filtered_cb = filtered_hits.clone();
         let root_done_cb = root_done.clone();
         let cv_cb = cv.clone();
-        let target = canon_root.clone();
+        let target = root.clone();
         let visible_for_cb = visible.clone();
 
         engine.compute(
@@ -1024,8 +1043,7 @@ mod tests {
         let rec_mtime_cb = rec_mtime.clone();
         let done_cb = done.clone();
         let cv_cb = cv.clone();
-        // Canonicalize so we match the engine's reported path.
-        let target = std::fs::canonicalize(dir).unwrap();
+        let target = dir.to_owned();
 
         let start = std::time::Instant::now();
         engine.compute(
