@@ -46,9 +46,10 @@ export component AboutDialog inherits PopupWindow {
                         alignment: center;
                         Text { text: "Spacefinder"; color: Theme.text; font-size: 22px; font-weight: 700; }
                         Text { text: @tr("Version {}", root.version); color: Theme.text-muted; }
+                        Rectangle { height: 6px; }
+                        Text { text: @tr("By {}", "Thorbjørn Lindeijer"); color: Theme.text; }
                     }
                 }
-                Text { text: @tr("Author: {}", "Thorbjørn Lindeijer"); color: Theme.text; }
                 HorizontalLayout {
                     alignment: end;
                     Button { text: @tr("Close"); clicked => { root.close(); } }

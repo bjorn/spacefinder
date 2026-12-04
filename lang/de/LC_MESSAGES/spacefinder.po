@@ -373,8 +373,8 @@ msgid "Version {}"
 msgstr "Version {}"
 
 msgctxt "AboutDialog"
-msgid "Author: {}"
-msgstr "Autor: {}"
+msgid "By {}"
+msgstr "Von {}"
 
 msgctxt "AboutDialog"
 msgid "Close"
