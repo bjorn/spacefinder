@@ -381,6 +381,17 @@ impl App {
                 .and_then(|i| self.recent_locations.remove(i));
             let entries = std::mem::take(&mut self.entries);
             let column_cells = std::mem::take(&mut self.column_cells);
+            let mut cells = if self.view_mode == 2 && self.columns_show_hidden == self.show_hidden {
+                columns::zoom_into(&column_cells, &self.current)
+            } else {
+                Vec::new()
+            };
+            // A first visit has size totals but no listing to lay out yet.
+            // Keep the parent map on screen until the child's rows arrive.
+            let hold_treemap = self.view_mode == 3
+                && snapshot.is_none()
+                && self.current.parent() == self.listed_path.as_deref()
+                && !self.treemap_tiles.is_empty();
             if let Some(path) = self.listed_path.take()
                 && self.listing_error.is_none()
             {
@@ -399,18 +410,22 @@ impl App {
             }
             self.selection.clear();
             self.last_clicked = None;
-            let mut cells = Vec::new();
             let mut device_text = SharedString::default();
             if let Some(snapshot) = snapshot {
                 self.listed_path = Some(snapshot.path);
                 self.entries = snapshot.entries;
                 device_text = snapshot.device_text;
-                if snapshot.columns_show_hidden == self.show_hidden {
+                if snapshot.columns_show_hidden == self.show_hidden
+                    && !snapshot.column_cells.is_empty()
+                {
                     cells = snapshot.column_cells;
                 }
             }
             self.rebuild_view();
             self.set_column_cells(cells);
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_holding_treemap(hold_treemap);
+            }
             if self.view_mode == 3 {
                 self.recompute_treemap();
             }
@@ -588,6 +603,11 @@ impl App {
     /// window size at all.
     fn recompute_treemap(&mut self) {
         if let Some(ui) = self.ui.upgrade() {
+            if ui.get_holding_treemap() && self.listed_path.is_none() && self.reading_folder {
+                self.treemap_tiles.clear();
+                return;
+            }
+            ui.set_holding_treemap(false);
             let unavailable: Vec<_> = self
                 .filtered
                 .iter()

@@ -87,6 +87,27 @@ struct RawChild {
     category: Option<FileCategory>,
 }
 
+/// Expand the visible part of a subtree into the new root's coordinate
+/// system while the worker lays out newly visible descendants.
+pub fn zoom_into(cells: &[LaidCell], path: &Path) -> Vec<LaidCell> {
+    let Some(root) = cells.iter().find(|c| c.is_dir && c.path == path) else {
+        return Vec::new();
+    };
+    let span = root.y_end - root.y_start;
+    cells
+        .iter()
+        .filter(|c| c.path.starts_with(path))
+        .cloned()
+        .map(|mut c| {
+            c.col -= root.col;
+            c.is_root = c.col == 0;
+            c.y_start = (c.y_start - root.y_start) / span;
+            c.y_end = (c.y_end - root.y_start) / span;
+            c
+        })
+        .collect()
+}
+
 fn read_children(parent: &Path, show_hidden: bool) -> Vec<RawChild> {
     let mut out = Vec::new();
     let Ok(dir) = fs::read_dir(parent) else {

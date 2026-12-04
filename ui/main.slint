@@ -40,6 +40,7 @@ export component MainWindow inherits Window {
 
     // Icicle columns view state.
     in property <[ColumnCell]> column-cells;
+    in property <bool> holding-treemap;
     // Squarified treemap view state.
     in property <[Tile]> treemap-tiles;
     in property <string> unavailable-names;
@@ -200,6 +201,7 @@ export component MainWindow inherits Window {
                     }
                     if root.view-mode == 3 : TreemapView {
                         tiles: root.treemap-tiles;
+                        if root.holding-treemap : TouchArea {}
                         tile-clicked(i, ctrl) => {
                             // Share the list/grid click handler. Pass
                             // `shift = false` since range-select makes
