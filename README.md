@@ -12,8 +12,8 @@ delete to free up disk?**
 
 ## Features so far
 
-- **Recursive directory sizes.** A parallel `jwalk` walker fills a shared
-  cache in the background. The UI stays responsive during the cold pass.
+- **Recursive directory sizes.** Background workers scan folders in
+  parallel. The status bar shows how many folders are still being scanned.
 - **Four views of the same data.**
   - List with sortable columns (name, modified, size) and stable fallback
     for unknown sizes.
@@ -45,7 +45,7 @@ operations with undo, watcher-based auto-refresh.
 ## Tech stack
 
 - Rust 2024 edition
-- [Slint](https://slint.dev/) for the UI, targeting 1.16
+- [Slint](https://slint.dev/) 1.19 for the UI
 - `jwalk` + `rayon` for parallel directory walking
 - `trash` for move-to-trash
 - `xdg-mime` and `freedesktop-icons` for MIME resolution (kept minimal for

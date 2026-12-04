@@ -11,10 +11,6 @@ use std::sync::Arc;
 
 pub const TRASH_TAG: &str = "__trash__";
 
-/// Placeholder shown while the recursive size of a Places entry is being
-/// computed in the background.
-const PENDING_SIZE: &str = "…";
-
 /// Result of [`build`]: the sidebar item list plus the (index, path) pairs
 /// of Places entries whose used-space totals should be filled in
 /// asynchronously.
@@ -102,7 +98,7 @@ pub fn build(icons: &Icons) -> Built {
         size: trash_files
             .as_ref()
             .filter(|p| p.exists())
-            .map(|_| PENDING_SIZE.into())
+            .map(|_| tr("Scanning…").into())
             .unwrap_or_default(),
         is_separator: false,
         is_header: false,
@@ -168,7 +164,7 @@ fn push_place(
         label: label.into(),
         icon,
         path: path.to_string_lossy().to_string().into(),
-        size: PENDING_SIZE.into(),
+        size: tr("Scanning…").into(),
         is_separator: false,
         is_header: false,
     });

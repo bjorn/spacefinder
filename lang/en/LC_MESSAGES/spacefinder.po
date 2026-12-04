@@ -309,3 +309,25 @@ msgstr ""
 msgctxt "Rust"
 msgid "Other"
 msgstr ""
+
+msgctxt "Rust"
+msgid "Reading folder…"
+msgstr ""
+
+msgctxt "Rust"
+msgid "Updating columns…"
+msgstr ""
+
+msgctxt "Rust"
+msgid "Could not read folder: {}"
+msgstr ""
+
+msgctxt "Rust"
+msgid "Scanning…"
+msgstr ""
+
+msgctxt "Rust"
+msgid "Scanning {} folder…"
+msgid_plural "Scanning {} folders…"
+msgstr[0] ""
+msgstr[1] ""

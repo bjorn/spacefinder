@@ -1,3 +1,4 @@
+import { Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { HeaderBar, Crumb } from "header_bar.slint";
 import { Sidebar, SidebarItem } from "sidebar.slint";
@@ -32,6 +33,7 @@ export component MainWindow inherits Window {
     in-out property <int> view-mode: 0;  // 0=list 1=grid 2=columns 3=treemap
     in property <int> sort-col: 0;
     in property <bool> sort-asc: true;
+    in property <bool> scanning;
     in property <string> status-text;
     in property <string> device-text;
 
@@ -220,8 +222,15 @@ export component MainWindow inherits Window {
                             padding-left: 12px;
                             padding-right: 12px;
                             spacing: 12px;
+                            if root.scanning : Spinner {
+                                width: 14px;
+                                height: 14px;
+                                indeterminate: true;
+                            }
                             Text {
                                 text: root.status-text;
+                                min-width: 0;
+                                overflow: elide;
                                 color: Theme.text-muted;
                                 font-size: 12px;
                                 vertical-alignment: center;

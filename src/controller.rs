@@ -15,7 +15,6 @@ use slint::{ComponentHandle, Global, Model, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -79,8 +78,15 @@ pub struct App {
     /// while sizes stream in.
     items_model: Rc<VecModel<FileItem>>,
     /// Bumped on every navigation / refresh. Stale size results carrying
-    /// an older generation are dropped by [`App::on_size_update`].
+    /// an older generation are dropped by [`App::apply_size_updates`].
     generation: u64,
+    listed_path: Option<PathBuf>,
+    reading_folder: bool,
+    listing_error: Option<String>,
+    pending_folders: usize,
+    columns_root_size: Option<SizeState>,
+    columns_layout_running: bool,
+    columns_layout_requested: bool,
     /// Parallel directory-size computer.
     size_engine: Arc<SizeEngine>,
 
@@ -143,12 +149,12 @@ pub struct App {
     /// stacking more than one pending save while the user mashes through
     /// state changes.
     save_scheduled: Rc<Cell<bool>>,
-    /// When `go_up` fires, the name of the directory we just left. After
+    /// When `go_up` fires, the path of the directory we just left. After
     /// the parent's listing is rebuilt, `refresh` consults this and sets
     /// the selection to the matching entry so the child the user came
     /// from stays highlighted (and is the anchor for subsequent arrow-
     /// key moves). Cleared after one use.
-    select_after_navigate: Option<String>,
+    select_after_navigate: Option<PathBuf>,
 }
 
 #[derive(Copy, Clone)]
@@ -205,6 +211,13 @@ impl App {
             pending_rename: None,
             items_model,
             generation: 0,
+            listed_path: None,
+            reading_folder: false,
+            listing_error: None,
+            pending_folders: 0,
+            columns_root_size: None,
+            columns_layout_running: false,
+            columns_layout_requested: false,
             size_engine: Arc::new(SizeEngine::new()),
             view_mode,
             column_selected_path: None,
@@ -338,10 +351,60 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        self.start_listing(false);
+    }
+
+    fn start_listing(&mut self, rescan_sizes: bool) {
         // Bump before kicking off any async work so in-flight callbacks from
         // a previous scan get dropped.
         self.generation = self.generation.wrapping_add(1);
 
+        self.reading_folder = true;
+        self.listing_error = None;
+        self.pending_folders = 0;
+        self.columns_root_size = None;
+        if self.listed_path.as_ref() != Some(&self.current) {
+            self.entries.clear();
+            self.filtered.clear();
+            self.selection.clear();
+            self.last_clicked = None;
+            self.column_cells.clear();
+            self.columns_model.set_vec(Vec::new());
+            self.recompute_treemap();
+        }
+        self.push_ui_state();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_device_text(Default::default());
+        }
+
+        let path = self.current.clone();
+        let generation = self.generation;
+        let ui = self.ui.clone();
+        std::thread::spawn(move || {
+            let listing = read_listing(&path, rescan_sizes);
+            let device_text = Self::compute_device_text(&path);
+            let _ = ui.upgrade_in_event_loop(move |ui| {
+                APP_TLS.with(|slot| {
+                    let Some(app) = slot.borrow().as_ref().and_then(Weak::upgrade) else {
+                        return;
+                    };
+                    let mut app = app.borrow_mut();
+                    if app.generation != generation {
+                        return;
+                    }
+                    app.reading_folder = false;
+                    ui.set_device_text(device_text.into());
+                    let (entries, jobs) = listing.unwrap_or_else(|e| {
+                        app.listing_error = Some(tr_fmt("Could not read folder: {}", &[&e]));
+                        (Vec::new(), Vec::new())
+                    });
+                    app.finish_listing(entries, jobs);
+                });
+            });
+        });
+    }
+
+    fn finish_listing(&mut self, entries: Vec<Entry>, jobs: Vec<PathBuf>) {
         // Selection is keyed on `entries` indices. Re-scanning replaces
         // the vector, which would otherwise orphan those indices onto
         // whatever rows happened to land at the same positions —
@@ -360,39 +423,8 @@ impl App {
         self.selection.clear();
         self.last_clicked = None;
 
-        self.entries = fs_scan::scan(&self.current).unwrap_or_else(|e| {
-            log::warn!("scan failed for {}: {}", self.current.display(), e);
-            Vec::new()
-        });
-        log::info!(
-            "scanned {} ({} entries)",
-            self.current.display(),
-            self.entries.len()
-        );
-        // Backfill dir sizes (and recursive mtimes) synchronously from
-        // the shared cache. `fs_scan::scan` always flags directories as
-        // `Calculating`, which is correct on a cold walk but produces a
-        // one-frame flash of "…" every time the user revisits a folder
-        // we've already settled. The async size pass still runs below;
-        // cache hits there no-op since the state is unchanged.
-        for entry in &mut self.entries {
-            if !entry.is_dir {
-                continue;
-            }
-            // Prefer a fresh cached value. If the cache entry is stale
-            // (marked by our invalidation code, or mtime moved), fall back
-            // to the last-known size so the row still shows something
-            // reasonable; `spawn_size_jobs` below will re-walk it and the
-            // callback replaces the placeholder with the fresh number.
-            let cached = dir_size::lookup_cached_total(&entry.path)
-                .or_else(|| dir_size::lookup_last_known_total(&entry.path));
-            if let Some((size, rec_mtime)) = cached {
-                entry.size_state = SizeState::Known(size);
-                if let Some(t) = rec_mtime {
-                    entry.modified = t;
-                }
-            }
-        }
+        self.entries = entries;
+        self.listed_path = Some(self.current.clone());
         // Re-resolve the snapshot against the new entries. Files that
         // were deleted, moved, or renamed drop out naturally — exactly
         // what the user expects after a trash or delete.
@@ -410,23 +442,25 @@ impl App {
         // If a preceding `go_up` requested it, re-select the child
         // directory we just left so it stays highlighted (and becomes
         // the keyboard-focus anchor). One-shot.
-        if let Some(name) = self.select_after_navigate.take()
+        if let Some(path) = self.select_after_navigate.take()
             && let Some(&eidx) = self
                 .filtered
                 .iter()
-                .find(|&&e| self.entries[e].name == name)
+                .find(|&&e| self.entries[e].path == path)
         {
             self.selection.clear();
             self.selection.insert(eidx);
             self.last_clicked = Some(eidx);
         }
-        self.push_ui_state();
-        self.spawn_size_jobs();
+        self.pending_folders = jobs.len();
+        self.spawn_size_jobs(jobs);
         if self.view_mode == 2 {
+            self.spawn_columns_size_jobs();
             self.recompute_columns();
         } else if self.view_mode == 3 {
             self.recompute_treemap();
         }
+        self.push_ui_state();
     }
 
     /// Run the icicle layout against the current directory and push
@@ -443,7 +477,45 @@ impl App {
     /// `changed content-h` callback is not needed, avoiding the binding
     /// loop it used to trip.
     fn recompute_columns(&mut self) {
-        let laid = columns::lay_out(&self.current, self.show_hidden);
+        if self.reading_folder || self.view_mode != 2 {
+            return;
+        }
+        if self.columns_layout_running {
+            self.columns_layout_requested = true;
+            return;
+        }
+        let path = self.current.clone();
+        let generation = self.generation;
+        let show_hidden = self.show_hidden;
+        let root_size = self.columns_root_size.unwrap_or(SizeState::Unknown);
+        let ui = self.ui.clone();
+        self.columns_layout_running = true;
+        self.refresh_status_text();
+        std::thread::spawn(move || {
+            let laid = columns::lay_out(&path, show_hidden, root_size);
+            let _ = ui.upgrade_in_event_loop(move |_| {
+                APP_TLS.with(|slot| {
+                    let Some(app) = slot.borrow().as_ref().and_then(Weak::upgrade) else {
+                        return;
+                    };
+                    let mut app = app.borrow_mut();
+                    app.columns_layout_running = false;
+                    if generation == app.generation
+                        && app.view_mode == 2
+                        && show_hidden == app.show_hidden
+                    {
+                        app.set_column_cells(laid);
+                    }
+                    if std::mem::take(&mut app.columns_layout_requested) {
+                        app.recompute_columns();
+                    }
+                    app.refresh_status_text();
+                });
+            });
+        });
+    }
+
+    fn set_column_cells(&mut self, laid: Vec<LaidCell>) {
         let selected = self.column_selected_path.as_deref();
         let cells: Vec<ColumnCell> = laid.iter().map(|c| laid_cell_to_ui(c, selected)).collect();
         self.columns_model.set_vec(cells);
@@ -536,218 +608,52 @@ impl App {
         self.treemap_legend_model.set_vec(items);
     }
 
-    /// Schedule directory-size computation for every directory path
-    /// currently referenced by the columns-view cells, plus the root
-    /// itself. This is a superset of the normal `spawn_size_jobs`
-    /// visible-paths scope because column mode needs sizes for deep
-    /// descendants, not just direct children of `current`.
-    fn spawn_columns_size_jobs(&self) {
-        if self.view_mode != 2 {
+    fn spawn_columns_size_jobs(&mut self) {
+        if self.reading_folder || self.listing_error.is_some() || self.columns_root_size.is_some() {
             return;
         }
-        // Kick off a walk of the columns root; the shared cache will
-        // populate entries for every descendant directory encountered,
-        // which is exactly what the layout needs.
-        //
-        // The batched update callback routes through
-        // `apply_size_updates` as usual. We reuse the same scope-filter
-        // infrastructure but widen the set to include every directory
-        // currently referenced by a cell.
+        if let Some(size) = dir_size::lookup_cached_size(&self.current) {
+            self.columns_root_size = Some(SizeState::Known(size));
+        } else {
+            self.columns_root_size = Some(SizeState::Calculating);
+            self.spawn_size_jobs(vec![self.current.clone()]);
+        }
+    }
+
+    /// Only requested roots affect the current view. Descendants warm the
+    /// cache without posting more work to the event loop.
+    fn spawn_size_jobs(&self, dirs: Vec<PathBuf>) {
         let generation = self.generation;
-        let ui = self.ui.clone();
-        let engine = self.size_engine.clone();
-
-        let mut visible: FxHashSet<PathBuf> = FxHashSet::default();
-        // The root itself settles at the top of the walk; pick it up.
-        visible.insert(self.current.clone());
-        if let Ok(canon) = std::fs::canonicalize(&self.current) {
-            visible.insert(canon);
-        }
-        // Every directory path referenced by a currently-laid cell.
-        for i in 0..self.columns_model.row_count() {
-            if let Some(cell) = self.columns_model.row_data(i)
-                && cell.is_dir
-            {
-                let p = PathBuf::from(cell.path.as_str());
-                visible.insert(p.clone());
-                if let Ok(canon) = std::fs::canonicalize(&p) {
-                    visible.insert(canon);
-                }
-            }
-        }
-        let visible = Arc::new(visible);
-
-        let pending: Arc<Mutex<Vec<SizeUpdate>>> = Arc::new(Mutex::new(Vec::new()));
-        let has_pending = Arc::new(AtomicBool::new(false));
-
-        let ui_for_cb = ui.clone();
-        let visible_cb = visible.clone();
-        let pending_cb = pending.clone();
-        let has_pending_cb = has_pending.clone();
-        let on_progress: crate::dir_size::ProgressFn = Box::new(
-            move |path: &Path, state: SizeState, recursive_mtime: Option<SystemTime>| {
-                if !visible_cb.contains(path) {
-                    return;
-                }
-                {
-                    let mut buf = match pending_cb.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    buf.push((path.to_path_buf(), state, recursive_mtime));
-                }
-                if has_pending_cb
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    let pending_cb2 = pending_cb.clone();
-                    let has_pending_cb2 = has_pending_cb.clone();
-                    let _ = ui_for_cb.upgrade_in_event_loop(move |_ui| {
-                        has_pending_cb2.store(false, Ordering::Release);
-                        let drained: Vec<SizeUpdate> = {
-                            let mut buf = match pending_cb2.lock() {
-                                Ok(g) => g,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                            std::mem::take(&mut *buf)
-                        };
+        let batch = Arc::new(Mutex::new(Vec::new()));
+        for dir in dirs {
+            let ui = self.ui.clone();
+            let batch = batch.clone();
+            let requested = dir.clone();
+            self.size_engine.compute(
+                dir,
+                generation,
+                Box::new(move |path, state, mtime| {
+                    if path != requested {
+                        return;
+                    }
+                    {
+                        let mut updates = batch.lock().unwrap();
+                        updates.push((requested.clone(), state, mtime));
+                        if updates.len() > 1 {
+                            return;
+                        }
+                    }
+                    let batch = batch.clone();
+                    let _ = ui.upgrade_in_event_loop(move |_| {
+                        let updates = std::mem::take(&mut *batch.lock().unwrap());
                         APP_TLS.with(|slot| {
-                            let Some(weak) = slot.borrow().clone() else {
-                                return;
-                            };
-                            let Some(app) = weak.upgrade() else { return };
-                            if let Ok(mut app) = app.try_borrow_mut() {
-                                app.apply_size_updates(generation, drained);
+                            if let Some(app) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                                app.borrow_mut().apply_size_updates(generation, updates);
                             }
                         });
                     });
-                }
-            },
-        );
-        engine.compute(self.current.clone(), generation, on_progress);
-    }
-
-    /// Queue a recursive-size computation for every directory in the current
-    /// listing. Cache hits complete synchronously inside `SizeEngine::compute`;
-    /// misses spawn onto the shared size thread pool.
-    ///
-    /// To keep the UI responsive while walking huge trees (HOME has ~630k
-    /// subdirs), callbacks are filtered and batched before reaching the
-    /// event loop:
-    ///
-    /// 1. **Scope filter.** The walker emits progress for every subdirectory
-    ///    it settles, warming the shared cache. Only paths that are direct
-    ///    children of the currently-viewed dir can actually move a visible
-    ///    row, so non-matches are dropped on the worker thread.
-    /// 2. **Coalescing.** Matches are pushed into a shared `Vec` under a
-    ///    mutex. The first push since the last drain posts a single
-    ///    `invoke_from_event_loop`; further pushes just append. When the
-    ///    callback fires on the main thread it drains the buffer in one go
-    ///    and applies all pending `set_row_data` updates.
-    ///
-    /// Together these turn a `~631k` event-loop dispatch storm into a small
-    /// handful per second.
-    fn spawn_size_jobs(&self) {
-        let generation = self.generation;
-        let ui = self.ui.clone();
-        let engine = self.size_engine.clone();
-
-        // Build the set of paths that could actually update a visible row.
-        // Non-matching progress events (deep descendants, unrelated subtrees)
-        // are dropped on the worker thread before ever reaching the event
-        // loop. The shared cache in `dir_size` is still populated for every
-        // subdir regardless.
-        let mut visible: FxHashSet<PathBuf> = FxHashSet::default();
-        for entry in &self.entries {
-            if entry.is_dir {
-                visible.insert(entry.path.clone());
-                // Include the canonicalized form as well so worker-side
-                // comparison works even when the walker reports via the
-                // resolved symlink path.
-                if let Ok(canon) = std::fs::canonicalize(&entry.path) {
-                    visible.insert(canon);
-                }
-            }
-        }
-        let visible = Arc::new(visible);
-
-        // Shared, batched update buffer. `has_pending` gates the posting of
-        // exactly one event-loop dispatch per drain cycle.
-        let pending: Arc<Mutex<Vec<SizeUpdate>>> = Arc::new(Mutex::new(Vec::new()));
-        let has_pending = Arc::new(AtomicBool::new(false));
-
-        for entry in &self.entries {
-            if !entry.is_dir {
-                continue;
-            }
-            // Skip only when the cache actually has a fresh entry: the
-            // backfill in `refresh()` will already have placed that value
-            // on the row and re-running the engine would just round-trip
-            // it through the event loop. A stale-flagged entry (whose
-            // backfill also produced a Known state, but from a
-            // `recursive_mtime = None` line) needs the walk to run so the
-            // placeholder can be replaced with a fresh number.
-            if dir_size::lookup_cached_size(&entry.path).is_some() {
-                continue;
-            }
-            let dir = entry.path.clone();
-            let ui_for_cb = ui.clone();
-            let visible = visible.clone();
-            let pending = pending.clone();
-            let has_pending = has_pending.clone();
-            let on_progress: crate::dir_size::ProgressFn = Box::new(
-                move |path: &Path, state: SizeState, recursive_mtime: Option<SystemTime>| {
-                    // Scope filter: only paths directly visible in the
-                    // current listing can affect a row. Everything else goes
-                    // straight to the shared cache and is dropped here.
-                    if !visible.contains(path) {
-                        return;
-                    }
-                    // Append to the batch buffer. If we are the first
-                    // producer since the last drain, post a single dispatch.
-                    {
-                        let mut buf = match pending.lock() {
-                            Ok(g) => g,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        buf.push((path.to_path_buf(), state, recursive_mtime));
-                    }
-                    if has_pending
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        let pending_cb = pending.clone();
-                        let has_pending_cb = has_pending.clone();
-                        let _ = ui_for_cb.upgrade_in_event_loop(move |_ui| {
-                            // Flip the gate before draining so any new
-                            // worker-side pushes that race in will post a
-                            // fresh dispatch for the next frame.
-                            has_pending_cb.store(false, Ordering::Release);
-                            let drained: Vec<SizeUpdate> = {
-                                let mut buf = match pending_cb.lock() {
-                                    Ok(g) => g,
-                                    Err(poisoned) => poisoned.into_inner(),
-                                };
-                                std::mem::take(&mut *buf)
-                            };
-                            APP_TLS.with(|slot| {
-                                let Some(weak) = slot.borrow().clone() else {
-                                    return;
-                                };
-                                let Some(app) = weak.upgrade() else {
-                                    return;
-                                };
-                                if let Ok(mut app) = app.try_borrow_mut() {
-                                    app.apply_size_updates(generation, drained);
-                                } else {
-                                    log::trace!("size update skipped: app already borrowed");
-                                }
-                            });
-                        });
-                    }
-                },
+                }),
             );
-            engine.compute(dir, generation, on_progress);
         }
     }
 
@@ -760,20 +666,14 @@ impl App {
             return;
         }
         for (path, state, recursive_mtime) in updates {
-            self.on_size_update_inner(&path, state, recursive_mtime);
+            if path == self.current {
+                self.columns_root_size = Some(state);
+            } else {
+                self.pending_folders -= 1;
+                self.on_size_update_inner(&path, state, recursive_mtime);
+            }
         }
-        // When sorting by size, the per-row `set_row_data` calls above only
-        // update the size *text* on existing rows; they do not reorder the
-        // list, so the view stays pinned to the pre-settle (all-zero) order.
-        // Re-run the filter+sort pass now that authoritative sizes are in,
-        // then rebuild just the items model from the new `filtered` ordering.
-        //
-        // This is cheap: the size-update callbacks are already coalesced into
-        // batches throttled to a handful per second by `spawn_size_jobs`, so
-        // at worst we re-sort a few-hundred-entry list a few times a second.
-        // For non-size sort columns the order cannot have changed, so we
-        // skip this path and only refresh the status text below.
-        if matches!(self.sort_col, SortCol::Size) {
+        if matches!(self.sort_col, SortCol::Size | SortCol::Modified) {
             self.rebuild_view();
             self.push_items_model();
         }
@@ -890,26 +790,7 @@ impl App {
 
     fn push_ui_state(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
-
-        let mut items: Vec<FileItem> = Vec::with_capacity(self.filtered.len());
-        for &eidx in self.filtered.iter() {
-            let e = &self.entries[eidx];
-            items.push(FileItem {
-                name: e.name.clone().into(),
-                icon: self.icons.for_path(&e.path, e.is_dir),
-                is_dir: e.is_dir,
-                size_text: e.size_text().into(),
-                modified_text: e.modified_text().into(),
-                selected: self.selection.contains(&eidx),
-                cut: self.cut_paths.contains(&e.path),
-                hidden: e.hidden,
-            });
-        }
-        // Replace the contents of the existing model in one go. Keeping the
-        // same `VecModel` instance means the views' bindings, scroll offset
-        // and selection don't churn, and background size workers can
-        // continue to mutate individual rows via `set_row_data`.
-        self.items_model.set_vec(items);
+        self.push_items_model();
 
         // Grid column count is now derived reactively in Slint from the
         // FileGridView's own width, so no tile-rows push is needed here.
@@ -936,8 +817,7 @@ impl App {
         });
         ui.set_sort_asc(self.sort_asc);
 
-        ui.set_status_text(self.compute_status_text().into());
-        ui.set_device_text(self.compute_device_text().into());
+        self.refresh_status_text();
     }
 
     /// Rebuild just the status-bar string from current state and push it to
@@ -947,19 +827,35 @@ impl App {
     /// would defeat the responsiveness batching.
     fn refresh_status_text(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
-        ui.set_status_text(self.compute_status_text().into());
-        ui.set_device_text(self.compute_device_text().into());
+        let pending = self.pending_folders
+            + usize::from(
+                self.view_mode == 2 && self.columns_root_size == Some(SizeState::Calculating),
+            );
+        let laying_out = self.view_mode == 2 && self.columns_layout_running;
+        ui.set_scanning(self.reading_folder || pending > 0 || laying_out);
+        let text = if self.reading_folder {
+            tr("Reading folder…")
+        } else if let Some(error) = &self.listing_error {
+            error.clone()
+        } else if pending > 0 {
+            let progress = tr_n_fmt(
+                "Scanning {} folder…",
+                "Scanning {} folders…",
+                pending,
+                &[&pending],
+            );
+            format!("{progress}   ·   {}", self.compute_status_text())
+        } else if laying_out {
+            tr("Updating columns…")
+        } else {
+            self.compute_status_text()
+        };
+        ui.set_status_text(text.into());
     }
 
     /// Build the right-aligned "N free of M" segment for the status bar.
-    ///
-    /// Calls `statvfs` synchronously. Single syscall, sub-millisecond on
-    /// local mounts. We accept that this can block on an unresponsive NFS
-    /// mount as a known tradeoff, since navigation already blocks on scan()
-    /// anyway. On any failure (statvfs error, weird path) we return an empty
-    /// string; the UI simply shows nothing on the right.
-    fn compute_device_text(&self) -> String {
-        let Some((avail, total)) = disk::free_and_total(&self.current) else {
+    fn compute_device_text(path: &Path) -> String {
+        let Some((avail, total)) = disk::free_and_total(path) else {
             return String::new();
         };
         let avail_s = format_size(avail, BINARY);
@@ -1041,13 +937,6 @@ impl App {
         self.last_clicked = None;
         self.column_selected_path = None;
         self.refresh();
-        // `refresh` handles `recompute_columns`, but column-mode also
-        // needs size jobs for the new root so deep descendants settle.
-        // The treemap is single-level, so the direct-child jobs from
-        // `spawn_size_jobs` are enough for it.
-        if self.view_mode == 2 {
-            self.spawn_columns_size_jobs();
-        }
         self.persist();
     }
 
@@ -1060,9 +949,6 @@ impl App {
         self.selection.clear();
         self.column_selected_path = None;
         self.refresh();
-        if self.view_mode == 2 {
-            self.spawn_columns_size_jobs();
-        }
         self.persist();
     }
 
@@ -1075,20 +961,14 @@ impl App {
         self.selection.clear();
         self.column_selected_path = None;
         self.refresh();
-        if self.view_mode == 2 {
-            self.spawn_columns_size_jobs();
-        }
         self.persist();
     }
 
     fn go_up(&mut self) {
         if let Some(parent) = self.current.parent() {
-            // Capture the directory name we are leaving so `refresh`
+            // Capture the directory we are leaving so `refresh`
             // can highlight it in the parent listing once loaded.
-            self.select_after_navigate = self
-                .current
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string());
+            self.select_after_navigate = Some(self.current.clone());
             // `navigate` already calls `persist`, no need to double-save.
             self.navigate(parent.to_path_buf());
         }
@@ -1619,14 +1499,15 @@ impl App {
         if mode == 2 {
             // Column view is rooted at `self.current`, same as list/grid.
             // No separate root to seed; just lay out and warm sizes.
-            self.recompute_columns();
             self.spawn_columns_size_jobs();
+            self.recompute_columns();
         } else if mode == 3 {
             // Treemap is rooted at `self.current` too. The direct-child
             // size jobs spawned by `refresh`/`navigate` already cover
             // what the single-level layout needs; just lay out.
             self.recompute_treemap();
         }
+        self.refresh_status_text();
         self.persist();
     }
 
@@ -1649,8 +1530,7 @@ impl App {
         if t == slint::SharedString::from(slint::platform::Key::F5).as_str() {
             // User-requested refresh: drop ancestor cache entries too, so
             // any external change that shifted sizes propagates up.
-            dir_size::invalidate_ancestors_of_paths([&self.current]);
-            self.refresh();
+            self.start_listing(true);
             return true;
         }
         if t == slint::SharedString::from(slint::platform::Key::Return).as_str() {
@@ -2099,6 +1979,43 @@ fn view_mode_to_config(m: i32) -> config::ViewMode {
     }
 }
 
+/// Decide which roots need work from the same cache lookup that fills each row.
+fn read_listing(path: &Path, rescan_sizes: bool) -> std::io::Result<(Vec<Entry>, Vec<PathBuf>)> {
+    let mut entries = fs_scan::scan(path)?;
+    if rescan_sizes {
+        dir_size::invalidate_ancestors_of_paths(
+            std::iter::once(path).chain(
+                entries
+                    .iter()
+                    .filter(|e| e.is_dir)
+                    .map(|e| e.path.as_path()),
+            ),
+        );
+    }
+    let mut jobs = Vec::new();
+    for entry in &mut entries {
+        if !entry.is_dir {
+            continue;
+        }
+        // Prefer a fresh cached value. If the cache entry is stale
+        // (marked by our invalidation code, or mtime moved), fall back
+        // to the last-known size so the row still shows something
+        // reasonable; `spawn_size_jobs` below will re-walk it and the
+        // callback replaces the placeholder with the fresh number.
+        let cached = dir_size::lookup_cached_total(&entry.path).or_else(|| {
+            jobs.push(entry.path.clone());
+            dir_size::lookup_last_known_total(&entry.path)
+        });
+        if let Some((size, rec_mtime)) = cached {
+            entry.size_state = SizeState::Known(size);
+            if let Some(t) = rec_mtime {
+                entry.modified = t;
+            }
+        }
+    }
+    Ok((entries, jobs))
+}
+
 /// Format a byte total for the status bar. When `pending` is true, some
 /// directory sizes are still being computed (or were unreadable), so append a
 /// `+` to signal that the displayed number is a lower bound and may grow.
@@ -2378,10 +2295,7 @@ fn wire_callbacks(ui: &MainWindow, app: Rc<RefCell<App>>) {
                 "delete" => a.ctx_permanent_delete(),
                 "new-folder" => a.open_new_folder_dialog(),
                 "toggle-hidden" => a.toggle_hidden(),
-                "refresh" => {
-                    dir_size::invalidate_ancestors_of_paths([&a.current]);
-                    a.refresh();
-                }
+                "refresh" => a.start_listing(true),
                 _ => {}
             }
         });
@@ -2565,6 +2479,31 @@ fn main_menu(a: &App) -> Vec<MenuEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_refresh_queues_a_walk_for_a_cached_folder() {
+        let parent = tempfile::tempdir().unwrap();
+        let child = parent.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let engine = SizeEngine::new();
+        let (send, receive) = std::sync::mpsc::channel();
+        engine.compute(
+            child.clone(),
+            0,
+            Box::new(move |_, state, _| {
+                send.send(state).unwrap();
+            }),
+        );
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SizeState::Known(0)
+        );
+        assert!(read_listing(parent.path(), false).unwrap().1.is_empty());
+
+        let (entries, jobs) = read_listing(parent.path(), true).unwrap();
+        assert_eq!(entries[0].size_state, SizeState::Known(0));
+        assert_eq!(jobs, [child]);
+    }
 
     #[test]
     fn sort_col_round_trip() {

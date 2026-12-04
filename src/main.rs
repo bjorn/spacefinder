@@ -76,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("/"));
 
-    let _app = controller::App::new(&window, start, cfg);
+    let _app = controller::App::new(&window, std::path::absolute(start)?, cfg);
     window.run()?;
     Ok(())
 }

@@ -31,6 +31,7 @@
 
 use crate::category::FileCategory;
 use crate::dir_size::lookup_cached_size;
+use crate::fs_scan::SizeState;
 use humansize::{BINARY, format_size};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -140,16 +141,9 @@ fn read_children(parent: &Path, show_hidden: bool) -> Vec<RawChild> {
 /// entries also drop out of parent size totals: a parent whose only
 /// child is hidden will render empty. This mirrors how list and grid
 /// views consume `filtered` and keeps the layout math trivial.
-pub fn lay_out(root: &Path, show_hidden: bool) -> Vec<LaidCell> {
+pub fn lay_out(root: &Path, show_hidden: bool, root_size: SizeState) -> Vec<LaidCell> {
     let mut cells = Vec::new();
 
-    // Root cell: fill the whole column. Its size is the cached total (if
-    // any); a miss renders as pending with size 0, because we have no
-    // way to know the subtree size without the walker.
-    let (root_size, root_pending) = match lookup_cached_size(root) {
-        Some(n) => (n, false),
-        None => (0, true),
-    };
     let root_name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -157,12 +151,16 @@ pub fn lay_out(root: &Path, show_hidden: bool) -> Vec<LaidCell> {
     cells.push(LaidCell {
         col: 0,
         name: root_name,
-        size_text: format_cell_size(root_size, root_pending),
+        size_text: match root_size {
+            SizeState::Known(size) => format_size(size, BINARY),
+            SizeState::Calculating => "…".into(),
+            SizeState::Unknown => "?".into(),
+        },
         is_dir: true,
         y_start: 0.0,
         y_end: 1.0,
         path: root.to_path_buf(),
-        pending: root_pending,
+        pending: root_size == SizeState::Calculating,
         is_root: true,
         category: None,
     });
@@ -264,7 +262,7 @@ mod tests {
         // root will be flagged pending, but it must still be emitted
         // with col=0 and the full fractional span.
         let dir = std::env::temp_dir();
-        let cells = lay_out(&dir, true);
+        let cells = lay_out(&dir, true, SizeState::Calculating);
         assert!(!cells.is_empty(), "lay_out must always emit the root cell");
         let root = &cells[0];
         assert_eq!(root.col, 0);
@@ -277,7 +275,7 @@ mod tests {
     #[test]
     fn cells_stay_within_unit_interval() {
         let dir = std::env::temp_dir();
-        let cells = lay_out(&dir, true);
+        let cells = lay_out(&dir, true, SizeState::Calculating);
         for c in &cells {
             assert!(c.y_start >= 0.0);
             assert!(c.y_end <= 1.0 + 1e-5);
@@ -303,7 +301,7 @@ mod tests {
         fs::write(base.join("visible.txt"), b"visible content bytes").expect("write visible");
         fs::write(base.join(".hidden.txt"), b"hidden content bytes").expect("write hidden");
 
-        let hidden_off = lay_out(&base, false);
+        let hidden_off = lay_out(&base, false, SizeState::Calculating);
         let names_off: Vec<&str> = hidden_off.iter().map(|c| c.name.as_str()).collect();
         assert!(
             names_off.contains(&"visible.txt"),
@@ -316,7 +314,7 @@ mod tests {
             names_off
         );
 
-        let hidden_on = lay_out(&base, true);
+        let hidden_on = lay_out(&base, true, SizeState::Calculating);
         let names_on: Vec<&str> = hidden_on.iter().map(|c| c.name.as_str()).collect();
         assert!(
             names_on.contains(&".hidden.txt"),
