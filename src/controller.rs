@@ -629,31 +629,24 @@ impl App {
             let ui = self.ui.clone();
             let batch = batch.clone();
             let requested = dir.clone();
-            self.size_engine.compute(
-                dir,
-                generation,
-                Box::new(move |path, state, mtime| {
-                    if path != requested {
+            self.size_engine.compute_root(dir, move |state, mtime| {
+                {
+                    let mut updates = batch.lock().unwrap();
+                    updates.push((requested.clone(), state, mtime));
+                    if updates.len() > 1 {
                         return;
                     }
-                    {
-                        let mut updates = batch.lock().unwrap();
-                        updates.push((requested.clone(), state, mtime));
-                        if updates.len() > 1 {
-                            return;
+                }
+                let batch = batch.clone();
+                let _ = ui.upgrade_in_event_loop(move |_| {
+                    let updates = std::mem::take(&mut *batch.lock().unwrap());
+                    APP_TLS.with(|slot| {
+                        if let Some(app) = slot.borrow().as_ref().and_then(Weak::upgrade) {
+                            app.borrow_mut().apply_size_updates(generation, updates);
                         }
-                    }
-                    let batch = batch.clone();
-                    let _ = ui.upgrade_in_event_loop(move |_| {
-                        let updates = std::mem::take(&mut *batch.lock().unwrap());
-                        APP_TLS.with(|slot| {
-                            if let Some(app) = slot.borrow().as_ref().and_then(Weak::upgrade) {
-                                app.borrow_mut().apply_size_updates(generation, updates);
-                            }
-                        });
                     });
-                }),
-            );
+                });
+            });
         }
     }
 
@@ -1399,8 +1392,7 @@ impl App {
                 // cache-write-time check propagates the staleness up that
                 // chain without us having to compute it.
                 if let Some(trash_files) = dirs::data_dir().map(|d| d.join("Trash/files")) {
-                    let noop: dir_size::ProgressFn = Box::new(|_, _, _| {});
-                    self.size_engine.compute(trash_files, self.generation, noop);
+                    self.size_engine.compute_root(trash_files, |_, _| {});
                 }
                 self.refresh();
             }

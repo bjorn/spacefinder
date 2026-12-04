@@ -173,35 +173,28 @@ fn push_place(
 
 /// Schedule a recursive-size computation for every Places entry through the
 /// shared [`SizeEngine`]. Cache hits flow back synchronously; misses spawn
-/// onto the engine's thread pool. The walker emits progress for every
-/// directory it visits, but the per-target callback only forwards the one
-/// path it cares about, so deep descendants just warm the shared cache.
+/// onto the engine's thread pool. An active scan of the same root also
+/// supplies the sidebar result.
 pub fn spawn_places_size_jobs(
     engine: Arc<SizeEngine>,
     ui: slint::Weak<MainWindow>,
     targets: Vec<(usize, PathBuf)>,
 ) {
     for (idx, path) in targets {
-        let requested = path.clone();
         let ui_for_cb = ui.clone();
-        let on_progress: crate::dir_size::ProgressFn =
-            Box::new(move |reported: &Path, state: SizeState, _recursive_mtime| {
-                if reported != requested {
-                    return;
+        engine.compute_root(path, move |state, _| {
+            let formatted = match state {
+                SizeState::Known(n) => format_size(n, BINARY),
+                SizeState::Unknown => String::new(),
+                SizeState::Calculating => return,
+            };
+            let _ = ui_for_cb.upgrade_in_event_loop(move |ui| {
+                let model = ui.get_sidebar_items();
+                if let Some(mut row) = model.row_data(idx) {
+                    row.size = formatted.into();
+                    model.set_row_data(idx, row);
                 }
-                let formatted = match state {
-                    SizeState::Known(n) => format_size(n, BINARY),
-                    SizeState::Unknown => String::new(),
-                    SizeState::Calculating => return,
-                };
-                let _ = ui_for_cb.upgrade_in_event_loop(move |ui| {
-                    let model = ui.get_sidebar_items();
-                    if let Some(mut row) = model.row_data(idx) {
-                        row.size = formatted.into();
-                        model.set_row_data(idx, row);
-                    }
-                });
             });
-        engine.compute(path, 0, on_progress);
+        });
     }
 }

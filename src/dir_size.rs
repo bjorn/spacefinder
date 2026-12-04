@@ -34,9 +34,7 @@ use jwalk::rayon::{ThreadPool, ThreadPoolBuilder};
 use jwalk::{Parallelism, WalkDirGeneric};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::Arc;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use crate::fs_scan::{SizeState, on_disk_bytes};
@@ -83,18 +81,36 @@ struct CachedAgg {
     recursive_mtime: Option<SystemTime>,
 }
 
-static CACHE: LazyLock<Mutex<FxHashMap<PathBuf, CachedAgg>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+#[derive(Default)]
+struct Cache {
+    entries: FxHashMap<PathBuf, CachedAgg>,
+    invalidated: FxHashMap<PathBuf, u64>,
+    revision: u64,
+}
+
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
 /// Callback invoked for every directory whose size is settled during a walk.
 /// Receives the directory path, either the computed size or `Unknown`, and —
 /// when known — the maximum mtime across the subtree (so dir rows can show
 /// "last modified anywhere inside", not just "last direct-child change").
-pub type ProgressFn = Box<dyn Fn(&Path, SizeState, Option<SystemTime>) + Send + Sync>;
+type ProgressFn<'a> = dyn Fn(&Path, SizeState, Option<SystemTime>) + 'a;
+type Completion = Box<dyn FnOnce(SizeState, Option<SystemTime>) + Send>;
+
+struct Requests {
+    stamp: (u64, Option<SystemTime>),
+    callbacks: Vec<Completion>,
+}
+
+struct RootWalk {
+    current: Requests,
+    next: Option<Requests>,
+}
 
 /// Parallel size computer with a shared cache.
 pub struct SizeEngine {
     pool: ThreadPool,
+    walks: Mutex<FxHashMap<PathBuf, RootWalk>>,
 }
 
 impl SizeEngine {
@@ -107,7 +123,94 @@ impl SizeEngine {
             .thread_name(|i| format!("space-size-{}", i))
             .build()
             .expect("build rayon pool");
-        Self { pool }
+        Self {
+            pool,
+            walks: Mutex::default(),
+        }
+    }
+
+    /// Share a walk between consumers of the same root. If the root changes
+    /// or a refresh invalidates it, run one fresh pass after the active one.
+    pub fn compute_root(
+        self: &Arc<Self>,
+        dir: PathBuf,
+        done: impl FnOnce(SizeState, Option<SystemTime>) + Send + 'static,
+    ) {
+        let Ok(path) = std::fs::canonicalize(dir) else {
+            done(SizeState::Unknown, None);
+            return;
+        };
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        let mut walks = self.walks.lock().unwrap();
+        let cache = CACHE.lock().unwrap();
+        let stamp = (
+            cache.invalidated.get(&path).copied().unwrap_or_default(),
+            mtime,
+        );
+        let cached = cache
+            .entries
+            .get(&path)
+            .copied()
+            .filter(|agg| agg.recursive_mtime.is_some() && Some(agg.own_mtime) == mtime);
+        drop(cache);
+        if let Some(walk) = walks.get_mut(&path) {
+            let requests = if walk.current.stamp == stamp && walk.next.is_none() {
+                &mut walk.current
+            } else {
+                walk.next.get_or_insert_with(|| Requests {
+                    stamp,
+                    callbacks: Vec::new(),
+                })
+            };
+            requests.stamp = stamp;
+            requests.callbacks.push(Box::new(done));
+            return;
+        }
+        if let Some(agg) = cached {
+            drop(walks);
+            done(SizeState::Known(agg.size), agg.recursive_mtime);
+            return;
+        }
+        walks.insert(
+            path.clone(),
+            RootWalk {
+                current: Requests {
+                    stamp,
+                    callbacks: vec![Box::new(done)],
+                },
+                next: None,
+            },
+        );
+        drop(walks);
+        let engine = self.clone();
+        self.pool.spawn(move || {
+            loop {
+                let result = std::cell::Cell::new((SizeState::Unknown, None));
+                walk_and_aggregate(&path, &|reported, state, time| {
+                    if reported == path {
+                        result.set((state, time));
+                    }
+                });
+                let mut walks = engine.walks.lock().unwrap();
+                let walk = walks.get_mut(&path).unwrap();
+                let next = walk.next.take();
+                let again = next.is_some();
+                let finished = match next {
+                    Some(next) => std::mem::replace(&mut walk.current, next),
+                    None => walks.remove(&path).unwrap().current,
+                };
+                drop(walks);
+                let (state, time) = result.get();
+                for callback in finished.callbacks {
+                    callback(state, time);
+                }
+                if !again {
+                    break;
+                }
+            }
+        });
     }
 
     /// Schedule the size of `dir` (and all its descendant directories) to be
@@ -122,7 +225,13 @@ impl SizeEngine {
     /// argument is accepted only for caller convenience (it is not inspected
     /// by the engine); callers capture it in `on_progress` to discard stale
     /// results.
-    pub fn compute(&self, dir: PathBuf, _generation: u64, on_progress: ProgressFn) {
+    #[cfg(test)]
+    pub fn compute(
+        &self,
+        dir: PathBuf,
+        _generation: u64,
+        on_progress: Box<dyn Fn(&Path, SizeState, Option<SystemTime>) + Send>,
+    ) {
         // Fast path: cache hit for the top-level dir. This is the common case
         // when re-navigating into a previously-walked tree.
         if let Some((_, agg)) = lookup_cached(&dir) {
@@ -131,7 +240,7 @@ impl SizeEngine {
         }
 
         self.pool
-            .spawn(move || walk_and_aggregate(&dir, &on_progress));
+            .spawn(move || walk_and_aggregate(&dir, &*on_progress));
     }
 }
 
@@ -143,7 +252,7 @@ fn lookup_cached(dir: &Path) -> Option<(PathBuf, CachedAgg)> {
     let canon = std::fs::canonicalize(dir).ok()?;
     let current_mtime = std::fs::metadata(&canon).ok()?.modified().ok()?;
     let cache = CACHE.lock().ok()?;
-    let agg = cache.get(&canon).copied()?;
+    let agg = cache.entries.get(&canon).copied()?;
     let fresh = agg.recursive_mtime.is_some() && agg.own_mtime == current_mtime;
     fresh.then_some((canon, agg))
 }
@@ -173,7 +282,7 @@ pub fn lookup_cached_total(dir: &Path) -> Option<(u64, Option<SystemTime>)> {
 pub fn lookup_last_known_total(dir: &Path) -> Option<(u64, Option<SystemTime>)> {
     let canon = std::fs::canonicalize(dir).ok()?;
     let cache = CACHE.lock().ok()?;
-    let agg = cache.get(&canon).copied()?;
+    let agg = cache.entries.get(&canon).copied()?;
     Some((agg.size, agg.recursive_mtime))
 }
 
@@ -204,10 +313,13 @@ where
         }
     }
     if let Ok(mut cache) = CACHE.lock() {
-        for path in &targets {
-            if let Some(entry) = cache.get_mut(path) {
+        cache.revision += 1;
+        let revision = cache.revision;
+        for path in targets {
+            if let Some(entry) = cache.entries.get_mut(&path) {
                 entry.recursive_mtime = None;
             }
+            cache.invalidated.insert(path, revision);
         }
     }
 }
@@ -222,7 +334,12 @@ struct OpenDirectory {
 
 /// jwalk yields entries in depth-first order. When the walk leaves a
 /// directory, settle it and roll its totals into the still-open parent.
-fn finish_directory(stack: &mut Vec<OpenDirectory>, root: &Path, on_progress: &ProgressFn) {
+fn finish_directory(
+    stack: &mut Vec<OpenDirectory>,
+    root: &Path,
+    revision: u64,
+    on_progress: &ProgressFn<'_>,
+) {
     let dir = stack.pop().unwrap();
     let reported = if let Some(parent) = stack.last_mut() {
         parent.bytes = parent.bytes.saturating_add(dir.bytes);
@@ -242,11 +359,18 @@ fn finish_directory(stack: &mut Vec<OpenDirectory>, root: &Path, on_progress: &P
     };
     {
         let mut cache = CACHE.lock().unwrap();
-        let prior = cache.insert(dir.path.clone(), agg);
-        if prior.is_some_and(|p| p.size != dir.bytes) {
+        if cache
+            .invalidated
+            .get(&dir.path)
+            .is_none_or(|&r| r <= revision)
+            && cache
+                .entries
+                .insert(dir.path.clone(), agg)
+                .is_some_and(|p| p.size != dir.bytes)
+        {
             // Walker paths are already canonical cache keys.
             for parent in dir.path.ancestors().skip(1) {
-                if let Some(entry) = cache.get_mut(parent) {
+                if let Some(entry) = cache.entries.get_mut(parent) {
                     entry.recursive_mtime = None;
                 }
             }
@@ -255,7 +379,8 @@ fn finish_directory(stack: &mut Vec<OpenDirectory>, root: &Path, on_progress: &P
     on_progress(reported, SizeState::Known(dir.bytes), Some(dir.newest));
 }
 
-fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn) {
+fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn<'_>) {
+    let revision = CACHE.lock().unwrap().revision;
     let Ok(canon_root) = std::fs::canonicalize(root) else {
         on_progress(root, SizeState::Unknown, None);
         return;
@@ -275,7 +400,7 @@ fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn) {
             }
         };
         while stack.len() > entry.depth() {
-            finish_directory(&mut stack, root, on_progress);
+            finish_directory(&mut stack, root, revision, on_progress);
         }
         if entry.file_type.is_dir() {
             let mtime = entry
@@ -309,7 +434,7 @@ fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn) {
         on_progress(root, SizeState::Unknown, None);
     }
     while !stack.is_empty() {
-        finish_directory(&mut stack, root, on_progress);
+        finish_directory(&mut stack, root, revision, on_progress);
     }
 }
 
@@ -317,6 +442,49 @@ fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn simultaneous_requests_share_a_pass_and_refresh_gets_a_new_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        let file = path.join("data");
+        std::fs::write(&file, []).unwrap();
+        let engine = Arc::new(SizeEngine {
+            pool: ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+            walks: Mutex::default(),
+        });
+        let (release, blocker) = std::sync::mpsc::channel();
+        let (ready, started) = std::sync::mpsc::channel();
+        engine.pool.spawn(move || {
+            ready.send(()).unwrap();
+            blocker.recv().unwrap();
+        });
+        started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let first = send.clone();
+        engine.compute_root(path.clone(), move |state, _| {
+            std::fs::write(file, [1; 8192]).unwrap();
+            first.send(state).unwrap();
+        });
+        let second = send.clone();
+        engine.compute_root(path.clone(), move |state, _| second.send(state).unwrap());
+        invalidate_ancestors_of_paths([&path]);
+        engine.compute_root(path.clone(), move |state, _| send.send(state).unwrap());
+        release.send(()).unwrap();
+        let next = || {
+            receive
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        };
+        assert_eq!(next(), SizeState::Known(0));
+        assert_eq!(next(), SizeState::Known(0));
+        let fresh = next();
+        let bytes = on_disk_bytes(&std::fs::metadata(path.join("data")).unwrap());
+        assert_eq!(fresh, SizeState::Known(bytes));
+        assert_eq!(lookup_cached_size(&path), Some(bytes));
+    }
 
     /// Build a small on-disk tree we control end-to-end, so cache warm/cold
     /// behaviour is observable without depending on `$HOME`.
@@ -361,6 +529,7 @@ mod tests {
         let root = temp.path().file_name().unwrap().to_owned();
         let engine = SizeEngine {
             pool: ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+            walks: Mutex::default(),
         };
         for generation in 0..2 {
             let (send, receive) = std::sync::mpsc::channel();
@@ -795,7 +964,7 @@ mod tests {
         let inner_size = on_disk_bytes(&std::fs::metadata(root.join("sub/inner/c.bin")).unwrap());
         {
             let mut cache = CACHE.lock().unwrap();
-            cache.get_mut(&inner).unwrap().recursive_mtime = None;
+            cache.entries.get_mut(&inner).unwrap().recursive_mtime = None;
         }
         assert!(lookup_cached_total(&inner).is_none());
 
