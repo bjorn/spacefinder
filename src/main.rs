@@ -46,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::info!("translations: active language = {}", lang);
 
     let window = MainWindow::new()?;
+    window.set_app_version(env!("CARGO_PKG_VERSION").into());
 
     // Keep the Slint side in sync. `select_bundled_translation` uses the
     // language folder names under `lang/`. Auto-detection runs when the

@@ -1,9 +1,61 @@
-import { LineEdit } from "std-widgets.slint";
+import { Button, LineEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { TextButton } from "icon_button.slint";
 
 export component ModalBackdrop inherits Rectangle {
     background: #00000060;
+}
+
+export component AboutDialog inherits PopupWindow {
+    in property <string> version;
+    close-policy: close-on-click-outside;
+    forward-focus: keys;
+
+    ModalBackdrop {
+        TouchArea { clicked => { root.close(); } }
+    }
+    keys := FocusScope {
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if event.text == Key.Escape || event.text == Key.Return {
+                root.close();
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            width: 340px;
+            height: body.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Theme.bg-elevated;
+            border-color: Theme.border-strong;
+            border-width: 1px;
+            border-radius: Theme.radius;
+            TouchArea {}
+            body := VerticalLayout {
+                padding: 20px;
+                spacing: 16px;
+                HorizontalLayout {
+                    spacing: 16px;
+                    Image {
+                        width: 64px; height: 64px;
+                        source: @image-url("../assets/spacefinder.svg");
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: "Spacefinder"; color: Theme.text; font-size: 22px; font-weight: 700; }
+                        Text { text: @tr("Version {}", root.version); color: Theme.text-muted; }
+                    }
+                }
+                Text { text: @tr("Author: {}", "Thorbjørn Lindeijer"); color: Theme.text; }
+                HorizontalLayout {
+                    alignment: end;
+                    Button { text: @tr("Close"); clicked => { root.close(); } }
+                }
+            }
+        }
+    }
 }
 
 component DialogFrame inherits Rectangle {

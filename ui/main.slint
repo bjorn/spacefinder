@@ -8,7 +8,7 @@ import { FileGridView } from "file_grid.slint";
 import { ColumnsView, ColumnCell } from "columns_view.slint";
 import { TreemapView, Legend, Tile, LegendItem } from "treemap.slint";
 import { ContextMenu, MenuEntry } from "context_menu.slint";
-import { RenameDialog, NewFolderDialog, ConfirmDialog } from "dialogs.slint";
+import { AboutDialog, RenameDialog, NewFolderDialog, ConfirmDialog } from "dialogs.slint";
 
 export { FileListState, ColumnCell, Tile, LegendItem }
 
@@ -52,6 +52,8 @@ export component MainWindow inherits Window {
 
     // Context menu state
     in property <[MenuEntry]> context-entries;
+    in property <[MenuEntry]> main-menu-entries;
+    in property <string> app-version;
     in-out property <bool> context-visible: false;
     in-out property <length> context-x;
     in-out property <length> context-y;
@@ -142,6 +144,14 @@ export component MainWindow inherits Window {
                 root.view-mode-changed(v);
             }
             menu-clicked => { root.menu-clicked(); }
+            menu-entries: root.main-menu-entries;
+            menu-action(action) => {
+                if action == "about" {
+                    about.show();
+                } else {
+                    root.context-action(action);
+                }
+            }
         }
         HorizontalLayout {
             Sidebar {
@@ -320,6 +330,11 @@ export component MainWindow inherits Window {
     }
 
     // Dialogs overlay.
+    about := AboutDialog {
+        width: root.width;
+        height: root.height;
+        version: root.app-version;
+    }
     rename-dialog := RenameDialog {
         shown: root.rename-shown;
         initial-name: root.rename-initial;

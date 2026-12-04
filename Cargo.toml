@@ -10,7 +10,7 @@ readme = "README.md"
 authors = ["Thorbjørn Lindeijer <bjorn@lindeijer.nl>"]
 keywords = ["disk", "cleanup", "storage", "treemap", "filesystem"]
 categories = ["filesystem", "gui", "visualization"]
-include = ["src/**/*", "ui/**/*", "lang/**/*", "build.rs", "LICENSE", "README.md"]
+include = ["src/**/*", "ui/**/*", "lang/**/*", "assets/spacefinder.svg", "build.rs", "LICENSE", "README.md"]
 
 [dependencies]
 slint = "1.19"

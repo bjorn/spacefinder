@@ -363,3 +363,19 @@ msgid "Scanning {} folder…"
 msgid_plural "Scanning {} folders…"
 msgstr[0] "{} Ordner wird durchsucht…"
 msgstr[1] "{} Ordner werden durchsucht…"
+
+msgctxt "Rust"
+msgid "About"
+msgstr "Über"
+
+msgctxt "AboutDialog"
+msgid "Version {}"
+msgstr "Version {}"
+
+msgctxt "AboutDialog"
+msgid "Author: {}"
+msgstr "Autor: {}"
+
+msgctxt "AboutDialog"
+msgid "Close"
+msgstr "Schließen"

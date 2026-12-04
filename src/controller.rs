@@ -2432,19 +2432,12 @@ fn wire_callbacks(ui: &MainWindow, app: Rc<RefCell<App>>) {
     {
         let app = app.clone();
         ui.on_menu_clicked(move || {
-            // Show a context-style menu at a fixed position (top-right area).
             let Some(ui) = app.borrow().ui.upgrade() else {
                 return;
             };
-            ui.set_context_entries(ModelRc::from(Rc::new(VecModel::from(main_menu(
+            ui.set_main_menu_entries(ModelRc::from(Rc::new(VecModel::from(main_menu(
                 &app.borrow(),
             )))));
-            let size = ui.window().size();
-            let scale = ui.window().scale_factor();
-            let win_w = (size.width as f32) / scale;
-            ui.set_context_x(win_w - 260.0);
-            ui.set_context_y(44.0);
-            ui.set_context_visible(true);
         });
     }
     {
@@ -2584,6 +2577,8 @@ fn main_menu(a: &App) -> Vec<MenuEntry> {
         ),
         menu_separator(),
         menu_entry(&tr("Refresh"), "refresh", "F5"),
+        menu_separator(),
+        menu_entry(&tr("About"), "about", ""),
     ]
 }
 

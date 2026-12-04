@@ -365,3 +365,19 @@ msgid "Scanning {} folder…"
 msgid_plural "Scanning {} folders…"
 msgstr[0] ""
 msgstr[1] ""
+
+msgctxt "Rust"
+msgid "About"
+msgstr ""
+
+msgctxt "AboutDialog"
+msgid "Version {}"
+msgstr ""
+
+msgctxt "AboutDialog"
+msgid "Author: {}"
+msgstr ""
+
+msgctxt "AboutDialog"
+msgid "Close"
+msgstr ""

@@ -1,6 +1,7 @@
 import { LineEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { IconButton } from "icon_button.slint";
+import { ContextMenu, MenuEntry } from "context_menu.slint";
 
 export struct Crumb {
     label: string,
@@ -16,9 +17,13 @@ component Breadcrumbs inherits Rectangle {
     background: Theme.bg-component;
     border-radius: Theme.radius-small;
     horizontal-stretch: 1;
+    min-width: 0px;
+    clip: true;
     height: 32px;
 
     HorizontalLayout {
+        width: max(parent.width, self.preferred-width);
+        x: parent.width - self.width;
         padding-left: 8px;
         padding-right: 8px;
         spacing: 0px;
@@ -83,6 +88,8 @@ export component HeaderBar inherits Rectangle {
     callback search-changed(string);
     callback view-mode-changed(int);
     callback menu-clicked();
+    in property <[MenuEntry]> menu-entries;
+    callback menu-action(string);
     callback new-tab-clicked();
 
     height: Theme.header-height;
@@ -138,7 +145,7 @@ export component HeaderBar inherits Rectangle {
         search := LineEdit {
             text: root.search-text;
             placeholder-text: @tr("Type to search…");
-            width: 200px;
+            width: min(200px, root.width / 4);
             edited(text) => { root.search-changed(text); }
         }
 
@@ -164,9 +171,26 @@ export component HeaderBar inherits Rectangle {
             clicked => { root.view-mode-changed(3); }
         }
         Rectangle { width: 4px; }
-        IconButton {
+        menu-button := IconButton {
             icon: @image-url("icons/menu.svg");
-            clicked => { root.menu-clicked(); }
+            clicked => {
+                root.menu-clicked();
+                menu-popup.show();
+            }
+            menu-popup := PopupWindow {
+                width: popup-menu.width;
+                height: popup-menu.height;
+                x: menu-button.width - popup-menu.width;
+                y: menu-button.height + 2px;
+                close-policy: close-on-click-outside;
+                popup-menu := ContextMenu {
+                    entries: root.menu-entries;
+                    chosen(action) => {
+                        menu-popup.close();
+                        root.menu-action(action);
+                    }
+                }
+            }
         }
     }
 }
