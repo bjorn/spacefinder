@@ -46,7 +46,7 @@ operations with undo, watcher-based auto-refresh.
 
 - Rust 2024 edition
 - [Slint](https://slint.dev/) 1.19 for the UI
-- `jwalk` + `rayon` for parallel directory walking
+- Rayon for shared, parallel directory scans
 - `trash` for move-to-trash
 - `xdg-mime` and `freedesktop-icons` for MIME resolution (kept minimal for
   speed; richer icons are on the roadmap)

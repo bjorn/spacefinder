@@ -1,9 +1,8 @@
 //! Recursive directory size engine.
 //!
 //! Computes the total on-disk size of a directory subtree in the background
-//! using `jwalk` for traversal. Results are memoised in a process-wide
-//! cache keyed by `(canonical_path, mtime)` so re-visits are instant and each
-//! subtree is walked at most once.
+//! using a shared pool of directory readers. A process-wide cache retains
+//! settled sizes and modification times for revisits.
 //!
 //! # Caching
 //!
@@ -20,19 +19,18 @@
 //!
 //! # Cancellation
 //!
-//! The engine itself does not cancel running walks. Instead, each result is
-//! emitted to an `on_progress` callback; the caller is expected to compare a
-//! generation counter and drop stale results. The walk runs to completion so
-//! the cache is populated either way.
+//! A walk runs to completion even if the user navigates away. Callers
+//! discard obsolete completions using their listing generation.
 //!
 //! # Parallelism
 //!
-//! Independent roots run in parallel. Each worker reads its own subtree so a
-//! walk never blocks waiting for another worker from the same pool.
+//! Each job reads one directory. A parent subscribes to its children's
+//! results and releases its worker while the children run.
 
-use jwalk::rayon::{ThreadPool, ThreadPoolBuilder};
-use jwalk::{Parallelism, WalkDirGeneric};
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::hash_map::Entry;
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -40,26 +38,49 @@ use std::time::SystemTime;
 
 use crate::fs_scan::{SizeState, on_disk_bytes};
 
-/// Returns `true` if `meta` is a hardlinked file already counted in this walk.
-///
-/// On Unix we dedupe by `(dev, ino)` so each inode is summed once, matching
-/// `du`'s default. Std metadata does not expose link counts or inode ids on
-/// other platforms, so the dedup is a no-op there.
-#[cfg(unix)]
-fn already_counted_hardlink(
-    meta: &std::fs::Metadata,
-    seen_inodes: &mut FxHashSet<(u64, u64)>,
-) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino()))
+/// Track multiply linked files while combining independent subtree totals.
+#[derive(Clone, Default)]
+struct Totals {
+    bytes: u64,
+    newest: Option<SystemTime>,
+    links: FxHashMap<(u64, u64), u64>,
 }
 
-#[cfg(not(unix))]
-fn already_counted_hardlink(
-    _meta: &std::fs::Metadata,
-    _seen_inodes: &mut FxHashSet<(u64, u64)>,
-) -> bool {
-    false
+impl Totals {
+    fn add_file(&mut self, meta: &fs::Metadata) {
+        self.newest = self.newest.max(meta.modified().ok());
+        let bytes = on_disk_bytes(meta);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                match self.links.entry((meta.dev(), meta.ino())) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(bytes);
+                    }
+                    Entry::Occupied(_) => return,
+                }
+            }
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    fn merge(&mut self, mut child: Self) {
+        self.newest = self.newest.max(child.newest);
+        self.bytes = self.bytes.saturating_add(child.bytes);
+        // Move the smaller inode set into the larger one.
+        if self.links.len() < child.links.len() {
+            std::mem::swap(&mut self.links, &mut child.links);
+        }
+        for (inode, bytes) in child.links {
+            match self.links.entry(inode) {
+                Entry::Vacant(slot) => {
+                    slot.insert(bytes);
+                }
+                Entry::Occupied(_) => self.bytes = self.bytes.saturating_sub(bytes),
+            }
+        }
+    }
 }
 
 /// Cached per-directory aggregate: total on-disk bytes plus the most recent
@@ -82,6 +103,12 @@ struct CachedAgg {
     recursive_mtime: Option<SystemTime>,
 }
 
+impl CachedAgg {
+    fn fresh_at(&self, mtime: Option<SystemTime>) -> bool {
+        self.recursive_mtime.is_some() && Some(self.own_mtime) == mtime
+    }
+}
+
 #[derive(Default)]
 struct Cache {
     entries: FxHashMap<PathBuf, CachedAgg>,
@@ -91,157 +118,296 @@ struct Cache {
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
-/// Callback invoked for every directory whose size is settled during a walk.
-/// Receives the directory path, either the computed size or `Unknown`, and —
-/// when known — the maximum mtime across the subtree (so dir rows can show
-/// "last modified anywhere inside", not just "last direct-child change").
-type ProgressFn<'a> = dyn Fn(&Path, SizeState, Option<SystemTime>) + 'a;
-type Completion = Box<dyn FnOnce(SizeState, Option<SystemTime>) + Send>;
+type ScanResult = Result<Arc<Totals>, ErrorKind>;
+type Completion = Box<dyn FnOnce(ScanResult) + Send>;
 
-struct Requests {
-    stamp: (u64, Option<SystemTime>),
-    callbacks: Vec<Completion>,
+#[derive(Clone, Copy)]
+struct Stamp {
+    revision: u64,
+    mtime: Option<SystemTime>,
 }
 
-struct RootWalk {
+struct Requests {
+    stamp: Stamp,
+    callbacks: Vec<Completion>,
+    has_parent: bool,
+    // A separately requested descendant can finish before this walk
+    // reaches it. Keep its full result only for this pass.
+    early_results: FxHashMap<PathBuf, (Stamp, ScanResult)>,
+}
+
+impl Requests {
+    fn new(stamp: Stamp) -> Self {
+        Self {
+            stamp,
+            callbacks: Vec::new(),
+            has_parent: false,
+            early_results: FxHashMap::default(),
+        }
+    }
+
+    fn subscribe(&mut self, from_parent: bool, done: Completion) {
+        self.has_parent |= from_parent;
+        self.callbacks.push(done);
+    }
+}
+
+struct DirectoryJob {
     current: Requests,
     next: Option<Requests>,
 }
 
-/// Parallel size computer with a shared cache.
+struct PendingDirectory {
+    children_left: usize,
+    totals: Totals,
+}
+
 pub struct SizeEngine {
     pool: ThreadPool,
-    walks: Mutex<FxHashMap<PathBuf, RootWalk>>,
+    jobs: Mutex<FxHashMap<PathBuf, DirectoryJob>>,
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicU64,
 }
 
 impl SizeEngine {
-    pub fn new() -> Self {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let pool = ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("space-size-{}", i))
-            .build()
-            .expect("build rayon pool");
-        Self {
-            pool,
-            walks: Mutex::default(),
-        }
+    pub fn new() -> Arc<Self> {
+        Self::with_threads(std::thread::available_parallelism().map_or(4, |n| n.get()))
     }
 
-    /// Share a walk between consumers of the same root. If the root changes
-    /// or a refresh invalidates it, run one fresh pass after the active one.
+    fn with_threads(threads: usize) -> Arc<Self> {
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("space-size-{i}"))
+            .build()
+            .expect("build rayon pool");
+        Arc::new(Self {
+            pool,
+            jobs: Mutex::default(),
+            #[cfg(test)]
+            reads: Default::default(),
+        })
+    }
+
     pub fn compute_root(
         self: &Arc<Self>,
         dir: PathBuf,
         done: impl FnOnce(SizeState, Option<SystemTime>) + Send + 'static,
     ) {
-        let path = match std::fs::canonicalize(dir) {
+        let path = match fs::canonicalize(dir) {
             Ok(path) => path,
             Err(error) => return done(SizeState::Unknown(error.kind()), None),
         };
-        let mtime = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        let mut walks = self.walks.lock().unwrap();
-        let cache = CACHE.lock().unwrap();
-        let stamp = (
-            cache.invalidated.get(&path).copied().unwrap_or_default(),
+        let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        self.request(
+            path,
             mtime,
+            None,
+            Box::new(move |result| match result {
+                Ok(total) => done(SizeState::Known(total.bytes), total.newest),
+                Err(kind) => done(SizeState::Unknown(kind), None),
+            }),
         );
-        let cached = cache
-            .entries
-            .get(&path)
-            .copied()
-            .filter(|agg| agg.recursive_mtime.is_some() && Some(agg.own_mtime) == mtime);
-        drop(cache);
-        if let Some(walk) = walks.get_mut(&path) {
-            let requests = if walk.current.stamp == stamp && walk.next.is_none() {
-                &mut walk.current
+    }
+
+    /// A parent needs inode identities, while a display request only needs
+    /// bytes. An explicit refresh carries its minimum revision down the tree.
+    fn request(
+        self: &Arc<Self>,
+        path: PathBuf,
+        mtime: Option<SystemTime>,
+        parent_revision: Option<u64>,
+        done: Completion,
+    ) {
+        let mut jobs = self.jobs.lock().unwrap();
+        let cache = CACHE.lock().unwrap();
+        let revision = parent_revision
+            .unwrap_or_default()
+            .max(cache.invalidated.get(&path).copied().unwrap_or_default());
+        let stamp = Stamp { revision, mtime };
+        if let Some(job) = jobs.get_mut(&path) {
+            let batch = if job.next.is_none()
+                && job.current.stamp.revision >= revision
+                && job.current.stamp.mtime == mtime
+            {
+                &mut job.current
             } else {
-                walk.next.get_or_insert_with(|| Requests {
-                    stamp,
-                    callbacks: Vec::new(),
-                })
+                let next = job.next.get_or_insert_with(|| Requests::new(stamp));
+                next.stamp = Stamp {
+                    revision: revision.max(next.stamp.revision),
+                    mtime,
+                };
+                next
             };
-            requests.stamp = stamp;
-            requests.callbacks.push(Box::new(done));
+            batch.subscribe(parent_revision.is_some(), done);
             return;
         }
-        if let Some(agg) = cached {
-            drop(walks);
-            done(SizeState::Known(agg.size), agg.recursive_mtime);
+        if parent_revision.is_none()
+            && let Some(agg) = cache.entries.get(&path)
+            && agg.fresh_at(mtime)
+        {
+            let total = Totals {
+                bytes: agg.size,
+                newest: agg.recursive_mtime,
+                ..Totals::default()
+            };
+            drop(cache);
+            drop(jobs);
+            done(Ok(Arc::new(total)));
             return;
         }
-        walks.insert(
+        drop(cache);
+        if parent_revision.is_some() {
+            let early = path
+                .ancestors()
+                .skip(1)
+                .find_map(|ancestor| jobs.get_mut(ancestor)?.current.early_results.remove(&path));
+            if let Some((previous, result)) = early
+                && previous.revision >= revision
+                && previous.mtime == mtime
+            {
+                drop(jobs);
+                done(result);
+                return;
+            }
+        }
+        let mut current = Requests::new(stamp);
+        current.subscribe(parent_revision.is_some(), done);
+        jobs.insert(
             path.clone(),
-            RootWalk {
-                current: Requests {
-                    stamp,
-                    callbacks: vec![Box::new(done)],
-                },
+            DirectoryJob {
+                current,
                 next: None,
             },
         );
-        drop(walks);
+        drop(jobs);
+        self.schedule(path, stamp);
+    }
+
+    fn schedule(self: &Arc<Self>, path: PathBuf, stamp: Stamp) {
         let engine = self.clone();
-        self.pool.spawn(move || {
-            loop {
-                let result = std::cell::Cell::new((SizeState::Unknown(ErrorKind::Other), None));
-                walk_and_aggregate(&path, &|reported, state, time| {
-                    if reported == path {
-                        result.set((state, time));
+        self.pool.spawn(move || engine.read_directory(path, stamp));
+    }
+
+    fn read_directory(self: &Arc<Self>, path: PathBuf, stamp: Stamp) {
+        #[cfg(test)]
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entries = match fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(err) => return self.finish(path, stamp, Err(err.kind())),
+        };
+        let mut totals = Totals {
+            newest: stamp.mtime,
+            ..Totals::default()
+        };
+        let mut children = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+                totals.newest = totals.newest.max(modified);
+                children.push((entry.path(), modified));
+            } else if kind.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                totals.add_file(&meta);
+            }
+        }
+        if children.is_empty() {
+            return self.finish(path, stamp, Ok(Arc::new(totals)));
+        }
+
+        let pending = Arc::new(Mutex::new(PendingDirectory {
+            children_left: children.len(),
+            totals,
+        }));
+        for (child, mtime) in children {
+            let pending = pending.clone();
+            let engine = self.clone();
+            let parent = path.clone();
+            self.request(
+                child,
+                mtime,
+                Some(stamp.revision),
+                Box::new(move |result| {
+                    let mut pending = pending.lock().unwrap();
+                    // Unreadable children contribute no bytes to the parent.
+                    if let Ok(child) = result {
+                        pending.totals.merge(Arc::unwrap_or_clone(child));
                     }
-                });
-                let mut walks = engine.walks.lock().unwrap();
-                let walk = walks.get_mut(&path).unwrap();
-                let next = walk.next.take();
-                let again = next.is_some();
-                let finished = match next {
-                    Some(next) => std::mem::replace(&mut walk.current, next),
-                    None => walks.remove(&path).unwrap().current,
-                };
-                drop(walks);
-                let (state, time) = result.get();
-                for callback in finished.callbacks {
-                    callback(state, time);
+                    pending.children_left -= 1;
+                    if pending.children_left == 0 {
+                        let totals = std::mem::take(&mut pending.totals);
+                        drop(pending);
+                        // Queue the rollup so a deep chain of last children
+                        // does not complete recursively on one worker stack.
+                        let rollup = engine.clone();
+                        engine
+                            .pool
+                            .spawn(move || rollup.finish(parent, stamp, Ok(Arc::new(totals))));
+                    }
+                }),
+            );
+        }
+    }
+
+    fn finish(self: &Arc<Self>, path: PathBuf, stamp: Stamp, result: ScanResult) {
+        let mut jobs = self.jobs.lock().unwrap();
+        if let Ok(total) = &result
+            && let Some(own_mtime) = stamp.mtime
+        {
+            let agg = CachedAgg {
+                own_mtime,
+                size: total.bytes,
+                recursive_mtime: total.newest,
+            };
+            let mut cache = CACHE.lock().unwrap();
+            if cache
+                .invalidated
+                .get(&path)
+                .is_none_or(|&r| r <= stamp.revision)
+                && cache
+                    .entries
+                    .insert(path.clone(), agg)
+                    .is_some_and(|p| p.size != agg.size)
+            {
+                for parent in path.ancestors().skip(1) {
+                    if let Some(entry) = cache.entries.get_mut(parent) {
+                        entry.recursive_mtime = None;
+                    }
                 }
-                if !again {
+            }
+        }
+        let job = jobs.get_mut(&path).unwrap();
+        let next = job.next.take();
+        let next_stamp = next.as_ref().map(|n| n.stamp);
+        let finished = match next {
+            Some(next) => std::mem::replace(&mut job.current, next),
+            None => jobs.remove(&path).unwrap().current,
+        };
+        if !finished.has_parent {
+            for ancestor in path.ancestors().skip(1) {
+                if let Some(job) = jobs.get_mut(ancestor) {
+                    job.current
+                        .early_results
+                        .insert(path.clone(), (stamp, result.clone()));
                     break;
                 }
             }
-        });
-    }
-
-    /// Schedule the size of `dir` (and all its descendant directories) to be
-    /// computed in the background. For each directory settled by the walk,
-    /// including every subdirectory visited, not only `dir`, `on_progress`
-    /// is invoked with the resolved `SizeState`. The root is reported using
-    /// the caller's path, including relative paths and symlink components.
-    ///
-    /// Cache hits short-circuit: if `dir`'s `(path, mtime)` is already cached,
-    /// `on_progress` is invoked synchronously on the calling thread with
-    /// `SizeState::Known(size)` and no thread is spawned. The `generation`
-    /// argument is accepted only for caller convenience (it is not inspected
-    /// by the engine); callers capture it in `on_progress` to discard stale
-    /// results.
-    #[cfg(test)]
-    pub fn compute(
-        &self,
-        dir: PathBuf,
-        _generation: u64,
-        on_progress: Box<dyn Fn(&Path, SizeState, Option<SystemTime>) + Send>,
-    ) {
-        // Fast path: cache hit for the top-level dir. This is the common case
-        // when re-navigating into a previously-walked tree.
-        if let Some((_, agg)) = lookup_cached(&dir) {
-            on_progress(&dir, SizeState::Known(agg.size), agg.recursive_mtime);
-            return;
         }
-
-        self.pool
-            .spawn(move || walk_and_aggregate(&dir, &*on_progress));
+        drop(jobs);
+        let mut callbacks = finished.callbacks.into_iter();
+        if let Some(last) = callbacks.next_back() {
+            for callback in callbacks {
+                callback(result.clone());
+            }
+            last(result);
+        }
+        if let Some(next) = next_stamp {
+            self.schedule(path, next);
+        }
     }
 }
 
@@ -254,21 +420,20 @@ fn lookup_cached(dir: &Path) -> Option<(PathBuf, CachedAgg)> {
     let current_mtime = std::fs::metadata(&canon).ok()?.modified().ok()?;
     let cache = CACHE.lock().ok()?;
     let agg = cache.entries.get(&canon).copied()?;
-    let fresh = agg.recursive_mtime.is_some() && agg.own_mtime == current_mtime;
+    let fresh = agg.fresh_at(Some(current_mtime));
     fresh.then_some((canon, agg))
 }
 
 /// Synchronous cache probe for callers that need just the size. Returns
 /// `None` on a cache miss or any I/O error reading the directory's
-/// mtime. Does not schedule a walk; use [`SizeEngine::compute`] if a
+/// mtime. Does not schedule a walk; use [`SizeEngine::compute_root`] if a
 /// miss should trigger background work.
 pub fn lookup_cached_size(dir: &Path) -> Option<u64> {
     lookup_cached(dir).map(|(_, agg)| agg.size)
 }
 
 /// Synchronous cache probe returning `(size, recursive_mtime)`. Mirrors
-/// the payload that [`SizeEngine::compute`] would deliver via
-/// `on_progress` on a cache hit, minus the event-loop hop — callers that
+/// the payload delivered by [`SizeEngine::compute_root`] on a cache hit. Callers that
 /// own the target row synchronously can use this to avoid a first-frame
 /// flash of "pending" state for already-walked directories.
 pub fn lookup_cached_total(dir: &Path) -> Option<(u64, Option<SystemTime>)> {
@@ -325,138 +490,15 @@ where
     }
 }
 
-struct OpenDirectory {
-    path: PathBuf,
-    own_mtime: SystemTime,
-    newest: SystemTime,
-    bytes: u64,
-    read_error: Option<ErrorKind>,
-}
-
-/// jwalk yields entries in depth-first order. When the walk leaves a
-/// directory, settle it and roll its totals into the still-open parent.
-fn finish_directory(
-    stack: &mut Vec<OpenDirectory>,
-    root: &Path,
-    revision: u64,
-    on_progress: &ProgressFn<'_>,
-) {
-    let dir = stack.pop().unwrap();
-    let reported = if let Some(parent) = stack.last_mut() {
-        parent.bytes = parent.bytes.saturating_add(dir.bytes);
-        parent.newest = parent.newest.max(dir.newest);
-        dir.path.as_path()
-    } else {
-        root
-    };
-    if let Some(kind) = dir.read_error {
-        on_progress(reported, SizeState::Unknown(kind), None);
-        return;
-    }
-    let agg = CachedAgg {
-        own_mtime: dir.own_mtime,
-        size: dir.bytes,
-        recursive_mtime: Some(dir.newest),
-    };
-    {
-        let mut cache = CACHE.lock().unwrap();
-        if cache
-            .invalidated
-            .get(&dir.path)
-            .is_none_or(|&r| r <= revision)
-            && cache
-                .entries
-                .insert(dir.path.clone(), agg)
-                .is_some_and(|p| p.size != dir.bytes)
-        {
-            // Walker paths are already canonical cache keys.
-            for parent in dir.path.ancestors().skip(1) {
-                if let Some(entry) = cache.entries.get_mut(parent) {
-                    entry.recursive_mtime = None;
-                }
-            }
-        }
-    }
-    on_progress(reported, SizeState::Known(dir.bytes), Some(dir.newest));
-}
-
-fn walk_and_aggregate(root: &Path, on_progress: &ProgressFn<'_>) {
-    let revision = CACHE.lock().unwrap().revision;
-    let canon_root = match std::fs::canonicalize(root) {
-        Ok(path) => path,
-        Err(error) => return on_progress(root, SizeState::Unknown(error.kind()), None),
-    };
-    let walker = WalkDirGeneric::<((), ())>::new(canon_root)
-        .follow_links(false)
-        .skip_hidden(false)
-        .parallelism(Parallelism::Serial);
-    let mut stack: Vec<OpenDirectory> = Vec::new();
-    let mut seen_inodes = FxHashSet::default();
-    for result in walker {
-        let entry = match result {
-            Ok(entry) => entry,
-            Err(error) => {
-                if error.depth() == 0 {
-                    return on_progress(root, SizeState::Unknown(walk_error_kind(&error)), None);
-                }
-                log::trace!("size: walk error: {error}");
-                continue;
-            }
-        };
-        while stack.len() > entry.depth() {
-            finish_directory(&mut stack, root, revision, on_progress);
-        }
-        if entry.file_type.is_dir() {
-            let mtime = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            stack.push(OpenDirectory {
-                path: entry.path(),
-                own_mtime: mtime,
-                newest: mtime,
-                bytes: 0,
-                read_error: entry
-                    .read_children
-                    .as_ref()
-                    .and_then(|rc| rc.error())
-                    .map(walk_error_kind),
-            });
-        } else if entry.file_type.is_file()
-            && let Some(parent) = stack.last_mut()
-            && let Ok(meta) = entry.metadata()
-            && !already_counted_hardlink(&meta, &mut seen_inodes)
-        {
-            parent.bytes = parent.bytes.saturating_add(on_disk_bytes(&meta));
-            if let Ok(mtime) = meta.modified() {
-                parent.newest = parent.newest.max(mtime);
-            }
-        }
-    }
-    if stack.is_empty() {
-        on_progress(root, SizeState::Unknown(ErrorKind::Other), None);
-    }
-    while !stack.is_empty() {
-        finish_directory(&mut stack, root, revision, on_progress);
-    }
-}
-
-fn walk_error_kind(error: &jwalk::Error) -> ErrorKind {
-    error
-        .io_error()
-        .map_or(ErrorKind::Other, std::io::Error::kind)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn missing_root_reports_not_found() {
         let parent = tempfile::tempdir().unwrap();
-        let engine = Arc::new(SizeEngine::new());
+        let engine = SizeEngine::new();
         let (send, receive) = std::sync::mpsc::channel();
         engine.compute_root(parent.path().join("gone"), move |state, _| {
             send.send(state).unwrap();
@@ -475,10 +517,7 @@ mod tests {
         let path = temp.path().canonicalize().unwrap();
         let file = path.join("data");
         std::fs::write(&file, []).unwrap();
-        let engine = Arc::new(SizeEngine {
-            pool: ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-            walks: Mutex::default(),
-        });
+        let engine = SizeEngine::with_threads(1);
         let (release, blocker) = std::sync::mpsc::channel();
         let (ready, started) = std::sync::mpsc::channel();
         engine.pool.spawn(move || {
@@ -553,22 +592,17 @@ mod tests {
     fn one_worker_completes_cold_and_cached_relative_roots() {
         let temp = tempfile::tempdir_in(".").unwrap();
         let root = temp.path().file_name().unwrap().to_owned();
-        let engine = SizeEngine {
-            pool: ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
-            walks: Mutex::default(),
-        };
-        for generation in 0..2 {
+        let engine = SizeEngine::with_threads(1);
+        for _ in 0..2 {
             let (send, receive) = std::sync::mpsc::channel();
-            engine.compute(
-                PathBuf::from(&root),
-                generation,
-                Box::new(move |path, state, _| send.send((path.to_owned(), state)).unwrap()),
-            );
+            engine.compute_root(PathBuf::from(&root), move |state, _| {
+                send.send(state).unwrap()
+            });
             assert_eq!(
                 receive
                     .recv_timeout(std::time::Duration::from_secs(5))
                     .unwrap(),
-                (PathBuf::from(&root), SizeState::Known(0))
+                SizeState::Known(0)
             );
         }
     }
@@ -581,7 +615,7 @@ mod tests {
         let (root, expected) = make_fixture();
         let engine = SizeEngine::new();
 
-        let cold = run_once(&engine, &root, 1);
+        let cold = run_once(&engine, &root);
         assert_eq!(
             cold.root_total,
             Some(expected),
@@ -589,7 +623,7 @@ mod tests {
             expected
         );
 
-        let warm = run_once(&engine, &root, 2);
+        let warm = run_once(&engine, &root);
         assert_eq!(
             warm.root_total,
             Some(expected),
@@ -597,11 +631,10 @@ mod tests {
             expected
         );
 
-        // Cold touched many dirs; warm on a cache hit should emit exactly
-        // one progress event (for the root only).
+        assert_eq!(cold.dirs_seen, 3);
         assert_eq!(
-            warm.dirs_seen, 1,
-            "warm should short-circuit to a single cache-hit emission"
+            warm.dirs_seen, 0,
+            "a warm root should complete without opening any directories"
         );
         // And it should be virtually instantaneous. Give generous slack to
         // keep the check robust on slow CI / loaded machines.
@@ -614,113 +647,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Regression guard for the UI-responsiveness fix: the walker emits a
-    /// callback for every directory in the subtree, but the controller wraps
-    /// that callback in a visibility-scope filter so only direct children of
-    /// the currently-viewed dir ever make it through. This test builds a
-    /// multi-level tree, runs the walker with a filter matching only the
-    /// top-level children, and asserts that the filter fired for those
-    /// direct children and nothing deeper.
-    ///
-    /// Layout (identical to `make_fixture`):
-    ///   root/
-    ///     a.bin (file, never filtered in: not a dir)
-    ///     sub/            <- direct child, filtered in
-    ///       b.bin
-    ///       inner/        <- grandchild, MUST be filtered out
-    ///         c.bin
     #[test]
-    fn scope_filter_only_fires_for_direct_children() {
-        let (root, _) = make_fixture();
-        let canon_root = std::fs::canonicalize(&root).unwrap();
-        let engine = SizeEngine::new();
+    fn overlapping_parent_and_child_each_read_once_in_either_order() {
+        for child_first in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let downloads = home.path().join("Downloads");
+            fs::create_dir(&downloads).unwrap();
+            let file = downloads.join("data");
+            fs::write(&file, [7; 8192]).unwrap();
+            #[cfg(unix)]
+            fs::hard_link(&file, home.path().join("second-link")).unwrap();
+            let bytes = on_disk_bytes(&fs::metadata(&file).unwrap());
+            let engine = SizeEngine::with_threads(1);
+            let (send, receive) = std::sync::mpsc::channel();
 
-        // Build the "visible" set: direct-child dirs of `root`. The walker
-        // will settle and emit for every directory, including the root
-        // itself, `sub`, and `sub/inner`. Only `sub` is a direct child, so
-        // only that path should pass the filter.
-        let mut visible: FxHashMap<PathBuf, ()> = FxHashMap::default();
-        for e in std::fs::read_dir(&canon_root).unwrap() {
-            let e = e.unwrap();
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                visible.insert(e.path(), ());
-                if let Ok(c) = std::fs::canonicalize(e.path()) {
-                    visible.insert(c, ());
+            // The only worker queues both before either begins. One order
+            // exercises joining a job, the other collecting an early result.
+            engine.pool.install(|| {
+                let mut paths = [downloads.as_path(), home.path()];
+                if !child_first {
+                    paths.reverse();
                 }
+                for path in paths {
+                    let send = send.clone();
+                    engine.compute_root(path.to_owned(), move |state, _| send.send(state).unwrap());
+                }
+            });
+            for _ in 0..2 {
+                assert_eq!(
+                    receive
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap(),
+                    SizeState::Known(bytes)
+                );
             }
+            assert_eq!(engine.reads.load(Ordering::Relaxed), 2);
+            assert_eq!(lookup_cached_size(&downloads), Some(bytes));
+            assert_eq!(lookup_cached_size(home.path()), Some(bytes));
         }
+    }
 
-        // Counters: how many raw callbacks did the walker emit, and how
-        // many survived the scope filter.
-        let raw = Arc::new(AtomicU64::new(0));
-        let filtered_hits: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-        let root_done = Arc::new(Mutex::new(false));
-        let cv = Arc::new(std::sync::Condvar::new());
-
-        let raw_cb = raw.clone();
-        let filtered_cb = filtered_hits.clone();
-        let root_done_cb = root_done.clone();
-        let cv_cb = cv.clone();
-        let target = root.clone();
-        let visible_for_cb = visible.clone();
-
-        engine.compute(
-            root.clone(),
-            1,
-            Box::new(move |p, _s, _m| {
-                raw_cb.fetch_add(1, Ordering::Relaxed);
-                if visible_for_cb.contains_key(p) {
-                    filtered_cb.lock().unwrap().push(p.to_path_buf());
-                }
-                // Use the root completion to synchronize the test.
-                if p == target {
-                    *root_done_cb.lock().unwrap() = true;
-                    cv_cb.notify_all();
-                }
-            }),
-        );
-        let mut g = root_done.lock().unwrap();
-        while !*g {
-            g = cv.wait(g).unwrap();
-        }
-
-        // Walker should see every directory in the tree: root, sub, and
-        // sub/inner (at minimum).
-        assert!(
-            raw.load(Ordering::Relaxed) >= 3,
-            "walker should emit for every dir; saw {}",
-            raw.load(Ordering::Relaxed)
-        );
-
-        // But the scope filter should only admit direct children of `root`,
-        // i.e. `sub`. Neither `root` itself nor `sub/inner` are direct
-        // children of the currently-viewed dir in this setup.
-        let hits = filtered_hits.lock().unwrap();
-        assert_eq!(
-            hits.len(),
-            1,
-            "scope filter should admit exactly one direct child, got {:?}",
-            *hits
-        );
-        let sub_path = canon_root.join("sub");
-        let sub_alt = root.join("sub");
-        assert!(
-            hits.iter().any(|h| h == &sub_path || h == &sub_alt),
-            "the one admitted hit should be `sub`; got {:?}",
-            *hits
-        );
-
-        // And crucially: the grandchild `sub/inner` must never have been
-        // admitted, even though the walker settled it.
-        let inner_path = canon_root.join("sub").join("inner");
-        let inner_alt = root.join("sub").join("inner");
-        assert!(
-            !hits.iter().any(|h| h == &inner_path || h == &inner_alt),
-            "scope filter leaked a grandchild into the admitted set: {:?}",
-            *hits
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
+    #[test]
+    fn parent_refresh_requires_a_newer_child_pass() {
+        let home = tempfile::tempdir().unwrap();
+        let downloads = home.path().join("Downloads");
+        fs::create_dir(&downloads).unwrap();
+        let file = downloads.join("data");
+        fs::write(&file, []).unwrap();
+        let engine = SizeEngine::with_threads(1);
+        let (send, receive) = std::sync::mpsc::channel();
+        engine.pool.install(|| {
+            let first = send.clone();
+            engine.compute_root(downloads, move |state, _| {
+                fs::write(file, [1; 8192]).unwrap();
+                first.send(state).unwrap();
+            });
+            invalidate_ancestors_of_paths([home.path()]);
+            engine.compute_root(home.path().to_owned(), move |state, _| {
+                send.send(state).unwrap()
+            });
+        });
+        let next = || {
+            receive
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        };
+        assert_eq!(next(), SizeState::Known(0));
+        let expected = on_disk_bytes(&fs::metadata(home.path().join("Downloads/data")).unwrap());
+        assert_eq!(next(), SizeState::Known(expected));
+        assert_eq!(engine.reads.load(Ordering::Relaxed), 3);
     }
 
     /// Hardlinked files must be counted once per walk, matching `du`'s default.
@@ -747,7 +742,7 @@ mod tests {
 
         let expected = on_disk_bytes(&std::fs::metadata(&original).unwrap());
         let engine = SizeEngine::new();
-        let run = run_once(&engine, &root, 1);
+        let run = run_once(&engine, &root);
         assert_eq!(
             run.root_total,
             Some(expected),
@@ -792,7 +787,7 @@ mod tests {
         );
 
         let engine = SizeEngine::new();
-        let run = run_once(&engine, &root, 1);
+        let run = run_once(&engine, &root);
         let reported = run
             .root_recursive_mtime
             .expect("recursive mtime should be delivered");
@@ -828,7 +823,7 @@ mod tests {
     fn mtime_bump_misses_lookup_and_rewalk_updates() {
         let (root, expected) = make_fixture();
         let engine = SizeEngine::new();
-        assert_eq!(run_once(&engine, &root, 1).root_total, Some(expected));
+        assert_eq!(run_once(&engine, &root).root_total, Some(expected));
 
         wait_for_mtime_granularity();
         let new_file = root.join("d.bin");
@@ -845,10 +840,10 @@ mod tests {
             "placeholder must still serve the pre-change total"
         );
 
-        let run = run_once(&engine, &root, 2);
+        let run = run_once(&engine, &root);
         assert_eq!(run.root_total, Some(expected + new_bytes));
         assert!(
-            run.dirs_seen > 1,
+            run.dirs_seen > 0,
             "an mtime-invalidated dir must re-walk, not short-circuit"
         );
 
@@ -862,7 +857,7 @@ mod tests {
     fn invalidate_marks_the_passed_path_itself_stale() {
         let (root, expected) = make_fixture();
         let engine = SizeEngine::new();
-        assert_eq!(run_once(&engine, &root, 1).root_total, Some(expected));
+        assert_eq!(run_once(&engine, &root).root_total, Some(expected));
         assert!(lookup_cached_total(&root).is_some());
 
         invalidate_ancestors_of_paths([&root]);
@@ -885,7 +880,7 @@ mod tests {
     fn invalidate_of_deleted_descendant_stales_chain_and_rewalk_fixes() {
         let (root, expected) = make_fixture();
         let engine = SizeEngine::new();
-        assert_eq!(run_once(&engine, &root, 1).root_total, Some(expected));
+        assert_eq!(run_once(&engine, &root).root_total, Some(expected));
 
         let victim = root.join("sub/inner/c.bin");
         let victim_bytes = on_disk_bytes(&std::fs::metadata(&victim).unwrap());
@@ -916,7 +911,7 @@ mod tests {
             "stale entry must keep its last-known size as placeholder"
         );
 
-        let run = run_once(&engine, &root, 2);
+        let run = run_once(&engine, &root);
         assert_eq!(run.root_total, Some(expected - victim_bytes));
         for dir in [root.join("sub/inner"), root.join("sub"), root.clone()] {
             assert!(
@@ -938,7 +933,7 @@ mod tests {
     fn walk_size_change_marks_ancestors_stale() {
         let (root, expected) = make_fixture();
         let engine = SizeEngine::new();
-        assert_eq!(run_once(&engine, &root, 1).root_total, Some(expected));
+        assert_eq!(run_once(&engine, &root).root_total, Some(expected));
 
         // An external mutation shrinks `inner`; nobody called invalidate,
         // so `sub` and `root` still look fresh to the cache.
@@ -950,7 +945,7 @@ mod tests {
 
         // Walking the changed dir (analogue of the trash-dir walk) must
         // stale its ancestors: their totals embed the pre-delete size.
-        assert_eq!(run_once(&engine, &inner, 2).root_total, Some(0));
+        assert_eq!(run_once(&engine, &inner).root_total, Some(0));
         assert!(lookup_cached_total(&inner).is_some());
         for dir in [root.join("sub"), root.clone()] {
             assert!(
@@ -965,7 +960,7 @@ mod tests {
             "propagated staleness must keep the old total as placeholder"
         );
 
-        let run = run_once(&engine, &root, 3);
+        let run = run_once(&engine, &root);
         assert_eq!(run.root_total, Some(expected - victim_bytes));
         assert!(lookup_cached_total(&root).is_some());
 
@@ -984,7 +979,7 @@ mod tests {
     fn unchanged_rewalk_does_not_stale_ancestors() {
         let (root, expected) = make_fixture();
         let engine = SizeEngine::new();
-        assert_eq!(run_once(&engine, &root, 1).root_total, Some(expected));
+        assert_eq!(run_once(&engine, &root).root_total, Some(expected));
 
         let inner = std::fs::canonicalize(root.join("sub/inner")).unwrap();
         let inner_size = on_disk_bytes(&std::fs::metadata(root.join("sub/inner/c.bin")).unwrap());
@@ -994,7 +989,7 @@ mod tests {
         }
         assert!(lookup_cached_total(&inner).is_none());
 
-        let run = run_once(&engine, &inner, 2);
+        let run = run_once(&engine, &inner);
         assert_eq!(run.root_total, Some(inner_size));
 
         // The re-walked dir is fresh again...
@@ -1020,7 +1015,7 @@ mod tests {
     fn content_change_served_stale_until_invalidate() {
         let (root, expected) = make_fixture();
         let engine = SizeEngine::new();
-        assert_eq!(run_once(&engine, &root, 1).root_total, Some(expected));
+        assert_eq!(run_once(&engine, &root).root_total, Some(expected));
 
         let victim = root.join("sub/inner/c.bin");
         let old_bytes = on_disk_bytes(&std::fs::metadata(&victim).unwrap());
@@ -1045,7 +1040,7 @@ mod tests {
         invalidate_ancestors_of_paths([&victim]);
         assert!(lookup_cached_total(&root).is_none());
         assert_eq!(
-            run_once(&engine, &root, 2).root_total,
+            run_once(&engine, &root).root_total,
             Some(expected + (new_bytes - old_bytes))
         );
 
@@ -1087,7 +1082,7 @@ mod tests {
             return;
         };
         let engine = SizeEngine::new();
-        let run = run_once(&engine, Path::new(&path), 1);
+        let run = run_once(&engine, Path::new(&path));
         eprintln!(
             "PROBE {}: total={} bytes, dirs_seen={}, elapsed={:?}",
             path,
@@ -1107,7 +1102,7 @@ mod tests {
         let home = dirs::home_dir().expect("HOME");
         let engine = SizeEngine::new();
 
-        let cold = run_once(&engine, &home, 1);
+        let cold = run_once(&engine, &home);
         eprintln!(
             "COLD: {:?}, total={}, dirs_seen={}",
             cold.elapsed,
@@ -1117,7 +1112,7 @@ mod tests {
             cold.dirs_seen,
         );
 
-        let warm = run_once(&engine, &home, 2);
+        let warm = run_once(&engine, &home);
         eprintln!(
             "WARM: {:?}, total={}, dirs_seen={}",
             warm.elapsed,
@@ -1135,49 +1130,22 @@ mod tests {
         dirs_seen: u64,
     }
 
-    fn run_once(engine: &SizeEngine, dir: &Path, generation: u64) -> BenchRun {
-        let hits = Arc::new(AtomicU64::new(0));
-        let total = Arc::new(std::sync::Mutex::new(None::<u64>));
-        let rec_mtime: Arc<std::sync::Mutex<Option<SystemTime>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let done = Arc::new(std::sync::Mutex::new(false));
-        let cv = Arc::new(std::sync::Condvar::new());
-
-        let hits_cb = hits.clone();
-        let total_cb = total.clone();
-        let rec_mtime_cb = rec_mtime.clone();
-        let done_cb = done.clone();
-        let cv_cb = cv.clone();
-        let target = dir.to_owned();
-
+    fn run_once(engine: &Arc<SizeEngine>, dir: &Path) -> BenchRun {
+        let before = engine.reads.load(Ordering::Relaxed);
         let start = std::time::Instant::now();
-        engine.compute(
-            dir.to_path_buf(),
-            generation,
-            Box::new(move |p, s, m| {
-                hits_cb.fetch_add(1, Ordering::Relaxed);
-                if p == target {
-                    if let SizeState::Known(n) = s {
-                        *total_cb.lock().unwrap() = Some(n);
-                    }
-                    *rec_mtime_cb.lock().unwrap() = m;
-                    let mut g = done_cb.lock().unwrap();
-                    *g = true;
-                    cv_cb.notify_all();
-                }
-            }),
-        );
-        // Wait for the root's own result to come in. If the compute hit the
-        // cache, this fired synchronously before `compute` returned.
-        let mut g = done.lock().unwrap();
-        while !*g {
-            g = cv.wait(g).unwrap();
-        }
+        let (send, receive) = std::sync::mpsc::channel();
+        engine.compute_root(dir.to_path_buf(), move |state, time| {
+            send.send((state, time)).unwrap()
+        });
+        let (state, root_recursive_mtime) = receive.recv().unwrap();
         BenchRun {
             elapsed: start.elapsed(),
-            root_total: *total.lock().unwrap(),
-            root_recursive_mtime: *rec_mtime.lock().unwrap(),
-            dirs_seen: hits.load(Ordering::Relaxed),
+            root_total: match state {
+                SizeState::Known(bytes) => Some(bytes),
+                _ => None,
+            },
+            root_recursive_mtime,
+            dirs_seen: engine.reads.load(Ordering::Relaxed) - before,
         }
     }
 }

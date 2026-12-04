@@ -233,7 +233,7 @@ impl App {
             columns_root_size: None,
             columns_layout_running: false,
             columns_layout_requested: false,
-            size_engine: Arc::new(SizeEngine::new()),
+            size_engine: SizeEngine::new(),
             view_mode,
             column_selected_path: None,
             columns_model,
@@ -2578,13 +2578,7 @@ mod tests {
         std::fs::create_dir(&child).unwrap();
         let engine = SizeEngine::new();
         let (send, receive) = std::sync::mpsc::channel();
-        engine.compute(
-            child.clone(),
-            0,
-            Box::new(move |_, state, _| {
-                send.send(state).unwrap();
-            }),
-        );
+        engine.compute_root(child.clone(), move |state, _| send.send(state).unwrap());
         assert_eq!(
             receive.recv_timeout(Duration::from_secs(5)).unwrap(),
             SizeState::Known(0)

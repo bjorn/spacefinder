@@ -30,8 +30,9 @@ no Rust-side definition; they come from the `.slint` files.
 
 **Single UI thread + background workers.** The Slint UI thread owns
 `Rc<RefCell<App>>`. Workers read directory listings and lay out columns.
-`dir_size::SizeEngine` uses a Rayon pool to walk independent roots in
-parallel with `jwalk` and stores their totals in a shared cache. Workers post
+`dir_size::SizeEngine` uses a Rayon pool to read directories in parallel.
+Parents subscribe to child totals, sharing scans with the sidebar and the
+current listing. Workers post
 results back with `slint::Weak::upgrade_in_event_loop`; because the closure must
 be `Send`, it cannot capture the `Rc<App>`, so it fishes the app out of the
 thread-local `APP_TLS` instead. When editing async/size code, preserve this
