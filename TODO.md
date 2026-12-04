@@ -1,4 +1,4 @@
-# Space: roadmap
+# Spacefinder roadmap
 
 A disk-space cleanup tool. Point it at a directory, it scans and surfaces
 what is **old**, **bulky**, or **redundant** so you can clear it out with
@@ -312,13 +312,13 @@ the Wayland data device requires window-adapter plumbing.
 ## Removed from scope
 
 Features intentionally dropped from the earlier file-manager TODO because
-they do not fit Space: multi-tab, multi-window, inline rename, Open With
+they do not fit Spacefinder: multi-tab, multi-window, inline rename, Open With
 picker, path-bar autocomplete, preview pane / gallery mode, archive
 create/extract dialogs, network / GVFS mounts, desktop mode / applet,
 per-directory view settings, Ctrl+scroll zoom.
 
 **Cross-app clipboard cut/copy/paste** (uri-list,
-x-special/gnome-copied-files) is also out of scope. Space does not shuffle
+x-special/gnome-copied-files) is also out of scope. Spacefinder does not shuffle
 files between apps, it deletes them. The tiny clipboard story we keep:
 
 - "Copy path" already works (writes the selected paths as text, useful

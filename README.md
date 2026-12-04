@@ -1,11 +1,11 @@
-# Space
+# Spacefinder
 
 A disk-space cleanup tool. Point it at a directory and it surfaces what
 is **old**, **bulky**, or **redundant**, so you can clear it out with
 confidence.
 
 This is not a general-purpose file manager. Nautilus and its peers already
-do that job well. Space is optimized for one question: **what should I
+do that job well. Spacefinder is optimized for one question: **what should I
 delete to free up disk?**
 
 ![Treemap view of a cluttered folder, with tiles sized by disk usage and colored by file type](docs/screenshot.png)
@@ -56,8 +56,7 @@ compiled into the binary by `build.rs`.
 
 ## Installing
 
-Space is published on crates.io as **`spacefinder`** (the name `space` was
-already taken). It runs on Linux, Windows, and macOS.
+Spacefinder runs on Linux, Windows, and macOS. To install it from crates.io:
 
 ```
 cargo install spacefinder

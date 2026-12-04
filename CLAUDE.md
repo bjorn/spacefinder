@@ -56,7 +56,7 @@ walk via `SizeEngine::compute`.
 **Two independent translation layers.** Slint `.slint` strings use Slint's
 bundled-translation system (compiled by `build.rs`). Rust-side strings go
 through `i18n.rs`, a hand-rolled `.po` parser exposing `tr` / `tr_n` / `tr_fmt` /
-`tr_n_fmt`. Both read the same `lang/*/LC_MESSAGES/space.po` catalogs. A new
+`tr_n_fmt`. Both read the same `lang/*/LC_MESSAGES/spacefinder.po` catalogs. A new
 user-facing string must be added on whichever side renders it (and to the `.po`
 files for both languages).
 

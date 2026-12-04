@@ -53,7 +53,7 @@ slint-build = "1.19"
 strip = true
 
 [package.metadata.packager]
-product-name = "Space"
+product-name = "Spacefinder"
 identifier = "nl.lindeijer.spacefinder"
 description = "A disk-space cleanup tool: find old, bulky, or redundant files and clear them out."
 authors = ["Thorbjørn Lindeijer <bjorn@lindeijer.nl>"]

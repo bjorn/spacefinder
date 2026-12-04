@@ -174,7 +174,7 @@ jobs:
           done
       - name: Verify Gatekeeper acceptance
         run: |
-          spctl --assess --type execute --verbose=2 target/release/Space.app
+          spctl --assess --type execute --verbose=2 target/release/Spacefinder.app
           for dmg in target/release/*.dmg; do
             xcrun stapler validate "$dmg"
             spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
