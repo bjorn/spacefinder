@@ -4,9 +4,16 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      linux_tag:
+        description: Existing release tag to rebuild Linux packages for
+        required: true
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.linux_tag || github.ref_name }}
 
 jobs:
   # The tag must match the crate version in Cargo.toml; otherwise the
@@ -15,9 +22,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - name: Verify tag matches crate version
         run: |
-          tag="${GITHUB_REF_NAME#v}"
+          tag="${RELEASE_TAG#v}"
           ver=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
           if [ "$tag" != "$ver" ]; then
             echo "tag $tag does not match Cargo.toml version $ver"
@@ -33,6 +42,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - uses: Swatinem/rust-cache@v2
       - name: Install system dependencies
         run: |
@@ -50,29 +61,46 @@ jobs:
         run: cargo test --release
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
+      - name: Prepare AppImage launcher
+        working-directory: ${{ runner.temp }}
+        run: |
+          # cargo-packager 0.11.8 caches AppRun with only owner execute permission.
+          curl --fail --location --retry 3 --output AppRun \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          echo 'f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f  AppRun' | sha256sum --check
+          install -Dm755 AppRun "${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage/AppRun-x86_64"
       - name: Package
         run: cargo packager --release
         # linuxdeploy's bundled strip chokes on libraries that use newer
         # ELF relocations (.relr.dyn); skip stripping the bundled libs.
         env:
           NO_STRIP: "true"
+      - name: Verify packaged AppImage
+        working-directory: ${{ runner.temp }}
+        run: |
+          image=("$GITHUB_WORKSPACE"/target/release/*.AppImage)
+          "${image[0]}" --appimage-extract AppRun
+          test "$(stat -c %a squashfs-root/AppRun)" = 755
+          "${image[0]}" --appimage-extract-and-run --version
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           files: |
             target/release/*.AppImage
             target/release/*.deb
           # Only this job generates notes: each gh-release call appends the
           # generated notes to the existing body, so enabling it in every
           # job would duplicate them.
-          generate_release_notes: true
+          generate_release_notes: ${{ github.event_name == 'push' }}
           # Semver prerelease tags (v0.2.0-beta.1) must not become "Latest".
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
 
   # Build the Windows installer (NSIS setup.exe) and attach it to the same
   # GitHub Release for the tag.
   binaries-windows:
     needs: check
+    if: github.event_name == 'push'
     runs-on: windows-latest
     permissions:
       contents: write
@@ -104,6 +132,7 @@ jobs:
   # the .dmg but does not notarize it, so that is done separately.
   binaries-macos:
     needs: check
+    if: github.event_name == 'push'
     runs-on: macos-latest
     permissions:
       contents: write
@@ -194,7 +223,7 @@ jobs:
   crate:
     needs: check
     # Prerelease tags (v0.2.0-beta.3) only produce GitHub release binaries.
-    if: ${{ !contains(github.ref_name, '-') }}
+    if: ${{ github.event_name == 'push' && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     # Gate crate publishing behind the "release" environment. Configure it
     # under Settings > Environments with required reviewers so each publish
