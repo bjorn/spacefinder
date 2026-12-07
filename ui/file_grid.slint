@@ -120,7 +120,9 @@ export component FileGridView inherits Rectangle {
         // workloads are a few hundred to a few thousand items which handles
         // fine. The win is live column reflow driven entirely from Slint.
         for item[i] in root.items : GridTile {
-            x: root.h-padding + mod(i, root.cols) * root.tile-w;
+            // Use the full row's spacing even on the last, partly filled row.
+            property <length> gap: (root.width - root.cols * self.width) / (root.cols + 1);
+            x: self.gap + mod(i, root.cols) * (self.width + self.gap);
             y: 4px + floor(i / root.cols) * root.tile-h;
             item: item;
             index: i;
