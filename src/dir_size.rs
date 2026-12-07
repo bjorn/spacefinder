@@ -306,9 +306,12 @@ impl SizeEngine {
                 continue;
             };
             if kind.is_dir() {
-                let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+                let path = entry.path();
+                // Windows directory enumeration can return an older mtime.
+                // Read the cache stamp the same way as lookup_cached.
+                let modified = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
                 totals.newest = totals.newest.max(modified);
-                children.push((entry.path(), modified));
+                children.push((path, modified));
             } else if kind.is_file()
                 && let Ok(meta) = entry.metadata()
             {
@@ -980,6 +983,10 @@ mod tests {
         let (root, expected) = make_fixture();
         let engine = SizeEngine::new();
         assert_eq!(run_once(&engine, &root).root_total, Some(expected));
+        assert!(
+            lookup_cached_total(&root.join("sub")).is_some(),
+            "a newly scanned child must be fresh before the re-walk"
+        );
 
         let inner = std::fs::canonicalize(root.join("sub/inner")).unwrap();
         let inner_size = on_disk_bytes(&std::fs::metadata(root.join("sub/inner/c.bin")).unwrap());
