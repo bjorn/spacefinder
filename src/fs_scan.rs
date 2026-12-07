@@ -7,37 +7,24 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Bytes this file consumes on disk. On Unix this matches `du` (allocated
-/// 512-byte blocks, the `st_blocks` field) rather than `ls -l` (the declared
-/// length).
-///
-/// For a disk-cleanup tool the on-disk figure is what actually matters:
-///   * sparse files declare more than they allocate (VM images, some logs);
-///   * filesystem compression (BTRFS, ZFS) shrinks allocated bytes;
-///   * tiny files still occupy a whole cluster.
-///
-/// On non-Unix platforms the allocated size is not available through std
-/// metadata, so we fall back to the apparent length.
+/// Allocated size in bytes, calculated from the Unix count of 512-byte blocks.
 #[cfg(unix)]
 pub fn on_disk_bytes(meta: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     meta.blocks().saturating_mul(512)
 }
 
+/// File length in bytes, used on platforms without Unix block counts.
 #[cfg(not(unix))]
 pub fn on_disk_bytes(meta: &fs::Metadata) -> u64 {
     meta.len()
 }
 
-/// State of a directory-size computation for an `Entry`.
-///
-/// Files always have `SizeState::Known(size)` with the size taken directly
-/// from the direntry metadata at scan time. Directories start out as
-/// `Calculating` and flip to `Known` (or `Unknown` on permission errors)
-/// once the async size walker finishes that subtree.
+/// A file's size comes from its metadata. A directory starts as
+/// `Calculating` until a cached total or a scan result is available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizeState {
-    /// Size not yet computed (background walker still working on it).
+    /// No size is available yet.
     Calculating,
     /// Size is known in bytes.
     Known(u64),
@@ -62,11 +49,8 @@ pub struct Entry {
     pub name: String,
     pub path: PathBuf,
     pub is_dir: bool,
-    /// On-disk size in bytes (allocated blocks × 512).
-    ///
-    /// For directories this stays at 0 and the authoritative value lives in
-    /// `size_state`. For files it is `on_disk_bytes(&meta)` — matching `du`,
-    /// not `ls -l`.
+    /// File size from [`on_disk_bytes`]. Directories store zero here and
+    /// carry their recursive total in `size_state`.
     pub size: u64,
     /// For directories, this tracks the recursive size computation. For
     /// files it is always `Known(size)`.
@@ -79,8 +63,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Best-known size in bytes. For directories this is 0 until the walker
-    /// settles the subtree, then the computed total.
+    /// Best-known size in bytes, or zero for a directory without a total.
     pub fn effective_size(&self) -> u64 {
         match self.size_state {
             SizeState::Known(n) => n,

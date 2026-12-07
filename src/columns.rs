@@ -1,33 +1,13 @@
 //! Icicle columns view layout.
 //!
-//! Computes a flat `Vec<LaidCell>` of positioned cells for a depth-capped
-//! tree rooted at a single path. Column 0 is always exactly one cell (the
-//! root) spanning the full view height. Column N+1 places each directory
-//! in column N's range into its own `[y_start, y_end]` slice, proportional
-//! to its size share of the parent.
+//! The root fills column zero. Each directory's children divide its span
+//! in the next column in proportion to their sizes. Slint scales these
+//! fractional positions to the current view height.
 //!
-//! Sizes come from two places:
-//! - Files: `std::fs::metadata(path).len()`, read synchronously during the
-//!   shallow scan of each directory.
-//! - Directories: [`SizeEngine`]'s process-wide cache, which is populated
-//!   by the background walker. A cached hit is used directly; a miss
-//!   renders as `pending` and the cell's size falls back to the sum of
-//!   any files we can read cheaply at this level (zero if none). A
-//!   recomputation is triggered by the controller on every batched size
-//!   update, so pending cells settle as the walker reports.
-//!
-//! Layout is produced in fractional coordinates: each cell carries a
-//! `y_start` and `y_end` in `[0.0, 1.0]` relative to the usable column
-//! height. The Slint side multiplies these by its live inner height to
-//! produce pixel positions, so window resizes reflow entirely in the
-//! render layer without round-tripping through Rust (and without the
-//! binding loop the previous pixel-based implementation risked).
-//!
-//! The algorithm is strictly capped at [`VISIBLE_COLUMNS`] depth and
-//! skips cells thinner than [`MIN_RENDERABLE_FRAC`] so very large trees
-//! (`~$HOME`) never blow out allocations or swamp the renderer.
-//!
-//! The controller is the only caller; this module is pure data massaging.
+//! The layout reads file sizes with [`crate::fs_scan::on_disk_bytes`] and
+//! uses cached recursive totals for child directories. A directory with
+//! no fresh total gets no cell. Later size updates trigger a new layout.
+//! Traversal stops at [`VISIBLE_COLUMNS`] or when a cell is too thin to draw.
 
 use crate::category::FileCategory;
 use crate::dir_size::lookup_cached_size;
@@ -79,9 +59,9 @@ struct RawChild {
     name: String,
     path: PathBuf,
     is_dir: bool,
-    /// Best-known size (files: direntry len; dirs: cache hit or 0).
+    /// File size from metadata, or the directory's cached total (zero on a miss).
     size: u64,
-    /// Directory whose size is not yet in the cache.
+    /// Directory without a fresh cached total.
     pending: bool,
     /// File-type category. `None` for directories.
     category: Option<FileCategory>,
@@ -118,10 +98,6 @@ fn read_children(parent: &Path, show_hidden: bool) -> Vec<RawChild> {
         let is_dir = meta.is_dir();
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        // Skip dot-files when the user has not opted in to hidden entries.
-        // We drop them from the iteration entirely, so their size does
-        // not contribute to the parent's total either. See the module
-        // commit note on this MVP tradeoff.
         if !show_hidden && name.starts_with('.') {
             continue;
         }
@@ -157,11 +133,8 @@ fn read_children(parent: &Path, show_hidden: bool) -> Vec<RawChild> {
 /// always contains exactly one col-0 cell for the root; deeper columns
 /// may be sparse.
 ///
-/// When `show_hidden` is false, entries whose name begins with `.` are
-/// skipped during the directory walk. As a simplification, skipped
-/// entries also drop out of parent size totals: a parent whose only
-/// child is hidden will render empty. This mirrors how list and grid
-/// views consume `filtered` and keeps the layout math trivial.
+/// When `show_hidden` is false, only non-hidden children share the
+/// parent's span. Directory size labels still include hidden contents.
 pub fn lay_out(root: &Path, show_hidden: bool, root_size: SizeState) -> Vec<LaidCell> {
     let mut cells = Vec::new();
 
@@ -209,15 +182,8 @@ fn lay_out_children(
     // Sort largest-first for visual clarity and deterministic ordering.
     entries.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
 
-    // Skip empties: entries with size==0 take no space and would
-    // otherwise inflate the total zero-divisor guard.
     entries.retain(|e| e.size > 0 || e.pending);
 
-    // Pending dirs still need a visual slot, so use the max of their
-    // best-known size (0 for cold misses) and 1 so they at least appear
-    // proportionally... actually no: if we upscale pending rows we
-    // distort warm rows. Keep them at 0 and let them materialize once
-    // the walker settles.
     let total: u64 = entries.iter().map(|e| e.size).sum();
     if total == 0 {
         return;
@@ -226,8 +192,6 @@ fn lay_out_children(
     let mut cursor = y_start;
     for e in entries {
         if e.size == 0 {
-            // Pending directory with no cached size yet. Do not
-            // allocate space; it will take a slot on a later layout.
             continue;
         }
         let frac = e.size as f32 / total as f32;
@@ -274,10 +238,7 @@ mod tests {
 
     #[test]
     fn root_cell_always_spans_full_view() {
-        // Use a directory that definitely exists but whose size we do
-        // not pre-cache: the test temp dir. The cache miss means the
-        // root will be flagged pending, but it must still be emitted
-        // with col=0 and the full fractional span.
+        // A root whose size is still being calculated gets the full span.
         let dir = std::env::temp_dir();
         let cells = lay_out(&dir, true, SizeState::Calculating);
         assert!(!cells.is_empty(), "lay_out must always emit the root cell");
