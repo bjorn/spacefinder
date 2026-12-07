@@ -93,6 +93,7 @@ pub struct App {
     recent_locations: VecDeque<LocationSnapshot>,
     columns_show_hidden: bool,
     reading_folder: bool,
+    spinner_delay: slint::Timer,
     listing_error: Option<String>,
     pending_folders: FxHashSet<PathBuf>,
     pending_places: Vec<usize>,
@@ -227,6 +228,7 @@ impl App {
             recent_locations: VecDeque::new(),
             columns_show_hidden: cfg.show_hidden,
             reading_folder: false,
+            spinner_delay: slint::Timer::default(),
             listing_error: None,
             pending_folders: FxHashSet::default(),
             pending_places: places_to_size.iter().map(|(index, _)| *index).collect(),
@@ -906,9 +908,25 @@ impl App {
                 self.view_mode == 2 && self.columns_root_size == Some(SizeState::Calculating),
             );
         let laying_out = self.view_mode == 2 && self.columns_layout_running;
-        ui.set_scanning(
-            self.reading_folder || pending > 0 || laying_out || !self.pending_places.is_empty(),
-        );
+        let busy =
+            self.reading_folder || pending > 0 || laying_out || !self.pending_places.is_empty();
+        if !busy {
+            self.spinner_delay.stop();
+            ui.set_scanning(false);
+        } else if !ui.get_scanning() && !self.spinner_delay.running() {
+            // Cached listings often finish in a frame or two. Start the delay
+            // once per busy period so progress updates cannot postpone it.
+            let weak = self.ui.clone();
+            self.spinner_delay.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(200),
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_scanning(true);
+                    }
+                },
+            );
+        }
         let text = if self.reading_folder {
             tr("Reading folder…")
         } else if let Some(error) = &self.listing_error {
