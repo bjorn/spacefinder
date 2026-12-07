@@ -4508,7 +4508,6 @@ dependencies = [
  "slint-build",
  "tempfile",
  "trash",
- "walkdir",
  "windows-sys 0.61.2",
 ]
 

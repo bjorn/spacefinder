@@ -14,7 +14,6 @@ include = ["src/**/*", "ui/**/*", "lang/**/*", "assets/spacefinder.svg", "build.
 
 [dependencies]
 slint = "1.19"
-walkdir = "2.5"
 trash = "5"
 dirs = "7"
 mime_guess = "2"
