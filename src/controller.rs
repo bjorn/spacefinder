@@ -412,11 +412,12 @@ impl App {
             }
             self.selection.clear();
             self.last_clicked = None;
-            let mut device_text = SharedString::default();
             if let Some(snapshot) = snapshot {
                 self.listed_path = Some(snapshot.path);
                 self.entries = snapshot.entries;
-                device_text = snapshot.device_text;
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.set_device_text(snapshot.device_text);
+                }
                 if snapshot.columns_show_hidden == self.show_hidden
                     && !snapshot.column_cells.is_empty()
                 {
@@ -430,9 +431,6 @@ impl App {
             }
             if self.view_mode == 3 {
                 self.recompute_treemap();
-            }
-            if let Some(ui) = self.ui.upgrade() {
-                ui.set_device_text(device_text);
             }
         }
         self.listing_error = None;
@@ -927,41 +925,48 @@ impl App {
                 },
             );
         }
-        let text = if self.reading_folder {
+        // A restored listing already has the destination's count and size.
+        // On a first visit keep the previous summary during the short delay.
+        let has_listing = self.listed_path.as_ref() == Some(&self.current);
+        ui.set_has_listing(has_listing);
+        if let Some(error) = &self.listing_error {
+            ui.set_status_text(error.into());
+            ui.set_progress_text(SharedString::default());
+            return;
+        }
+        if has_listing {
+            ui.set_status_text(self.compute_status_text().into());
+        }
+        let progress = if self.reading_folder {
             tr("Reading folder…")
-        } else if let Some(error) = &self.listing_error {
-            error.clone()
         } else if pending == 1 {
             let path = self.pending_folders.iter().next().unwrap_or(&self.current);
             let name = path
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy();
-            let progress = tr_fmt("Scanning {}…", &[&name]);
-            format!("{progress}   ·   {}", self.compute_status_text())
+            tr_fmt("Scanning {}…", &[&name])
         } else if pending > 1 {
-            let progress = tr_n_fmt(
+            tr_n_fmt(
                 "Scanning {} folder…",
                 "Scanning {} folders…",
                 pending,
                 &[&pending],
-            );
-            format!("{progress}   ·   {}", self.compute_status_text())
+            )
         } else if laying_out {
             tr("Updating columns…")
         } else if !self.pending_places.is_empty() {
-            let progress = match self.pending_places.as_slice() {
+            match self.pending_places.as_slice() {
                 [index] => {
                     let row = ui.get_sidebar_items().row_data(*index).unwrap();
                     tr_fmt("Calculating size of {}…", &[&row.label])
                 }
                 _ => tr("Calculating sidebar sizes…"),
-            };
-            format!("{progress}   ·   {}", self.compute_status_text())
+            }
         } else {
-            self.compute_status_text()
+            String::new()
         };
-        ui.set_status_text(text.into());
+        ui.set_progress_text(progress.into());
     }
 
     fn spawn_places_size_jobs(&self, places: Vec<(usize, PathBuf)>) {

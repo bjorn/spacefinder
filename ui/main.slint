@@ -37,6 +37,9 @@ export component MainWindow inherits Window {
     in property <bool> sort-asc: true;
     in property <bool> scanning;
     in property <string> status-text;
+    in property <string> progress-text;
+    in property <bool> has-listing;
+    private property <bool> show-summary: root.has-listing || !root.scanning;
     in property <string> device-text;
 
     // Icicle columns view state.
@@ -265,7 +268,9 @@ export component MainWindow inherits Window {
                                 }
                             }
                             Text {
-                                text: root.status-text;
+                                text: !root.scanning || root.progress-text == "" ? root.status-text
+                                    : root.show-summary ? root.status-text + "   ·   " + root.progress-text
+                                    : root.progress-text;
                                 min-width: 0;
                                 overflow: elide;
                                 color: Theme.text-muted;
@@ -274,7 +279,7 @@ export component MainWindow inherits Window {
                                 horizontal-stretch: 1;
                             }
                             Text {
-                                text: root.device-text;
+                                text: root.show-summary ? root.device-text : "";
                                 color: Theme.text-muted;
                                 font-size: 12px;
                                 vertical-alignment: center;
